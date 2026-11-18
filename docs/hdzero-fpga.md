@@ -87,3 +87,17 @@ Slots agreeing with the batch decode, frame by frame, on the model's spectra of 
 | LMS without normalising (`9`) | 90, 90, 64% | 86, 63, 72, 73% | |
 
 So for the RTL: the one-direction walk (it lets a single descending pass build H, equalise and demap), but hdzrx's pilot interpolation of gain and phase across bins and the normalised LMS, both with reciprocals from lookup tables. The streamed picture is clean apart from the speckle that concealment would hide.
+
+### Stage B in integers
+
+`models/hdz_stageb.py` is stage B as the RTL will run it, in integers, on the front end's FFT output: 12-bit bins (times G[k] A >> 9), the whole-bin shift as a register (-1 for the C5), the timing ramp undone from the header offset, coherence in 12-bit-shifted sums, the run's phase by CORDIC, the sign walk by the sign of Re(Z conj(previous)), 1/H and the pilot gain by a 256-entry reciprocal table on a 9-bit mantissa, the pilot phase line by fixed sums over the known pilot positions, decisions in Q11 (A = 916), LMS taps in Q14 with mu 1/16.
+
+On the first 4M samples of each capture, every frame finds its three special symbols, and slots agree with the batch decode about as well as the float stream does:
+
+| | Float stream | Integer model |
+| --- | --- | --- |
+| 191225 | 96, 95, 81% | 90, 94, 78, 93% |
+| 191206 | 90, 84, 95, 96% | 89, 81, 94, 94% |
+| 191250 | 83, 80, 80, 79% | 80, 76, 78, 71% |
+
+It is the reference for the stage B RTL, block by block.

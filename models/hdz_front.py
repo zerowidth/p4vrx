@@ -320,10 +320,12 @@ def front(i, q, taps=TAPS, shift=OUT_SHIFT, trace=None, float_fft=False, float_r
     vr, vi = np.clip(vr, -63, 63), np.clip(vi, -63, 63)
     words = []
     base = 0
+    offs = []
     for k, (t, cfo_ok, resync) in enumerate(starts):
         if k == 0 or resync:
             base = t - SYM * k
         off = (t - SYM * k - base) & 0xFFF
+        offs.append(off)
         words.append(word(MARK, MARK))
         words.append(hdr_word(k & 0xFFF))
         words.append(hdr_word(int(cfo_ok) | int(resync) << 1))
@@ -333,7 +335,8 @@ def front(i, q, taps=TAPS, shift=OUT_SHIFT, trace=None, float_fft=False, float_r
     info = {"samples_27": L, "blocks": nblocks, "peaks": [p[1] for p in peaks], "thetas": [t for _, t in steps],
             "symbols": len(starts), "clip": clip, "bin_rms": rms, "agc": sorted(set(agcs.tolist()))[:12]}
     if trace is not None:
-        trace.update(xd_i=xd_i, xd_q=xd_q, yr=yr, yi=yi, zr=zr, zi=zi, starts=starts, fr=fr, fi=fi)
+        trace.update(xd_i=xd_i, xd_q=xd_q, yr=yr, yi=yi, zr=zr, zi=zi, starts=starts, fr=fr, fi=fi, agcs=agcs, offs=offs,
+                     gain_out=g)
     return np.array(words, np.uint16), info
 
 
