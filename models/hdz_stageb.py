@@ -105,7 +105,7 @@ GAP_K = {g: round((1 << 16) / g) for g in np.unique(np.diff(CONT)).tolist()}
 CORDIC_GAIN_Q11 = round(2048 * 1.646760258)   # 2^11 times the CORDIC's gain: the pilots come out at 2048
 
 
-def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False):
+def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False, trace=None):
     """Per-symbol slots and flags from the front end's FFT output. Returns a list of dicts, one a symbol."""
     nsym = len(fr)
     out = []
@@ -139,6 +139,11 @@ def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False):
             ep = int(np.sum((pr * pr + pi * pi)[ACTIVE]))
             a, b, ce, cp = nr >> 12, ni >> 12, ex >> 12, ep >> 12
             hi = (a * a + b * b) * 64 > 23 * ce * cp
+            if trace is not None:
+                trace.setdefault("coh", {})[t] = (nr, ni, ex, ep)
+        if trace is not None:
+            trace.setdefault("x", {})[t] = (xr.copy(), xi.copy())
+            trace.setdefault("vin", {})[t] = (vr.copy(), vi.copy())
         flags = {"t": t, "train": hi, "data": False, "frame_start": False, "special": 0, "slots": None}
         if hi:
             if run == 0:
