@@ -13,6 +13,7 @@ module hdz_sb (
     input  wire signed [11:0] in_im,
     input  wire        [9:0]  in_off,
     input  wire               in_resync,
+    input  wire signed [3:0]  kshift,         // any clock, changed rarely: the whole-bin carrier offset
     input  wire               take,           // clk40: the bus takes a word
     output wire        [13:0] word,           // clk40: the word it takes
     input  wire               clk,
@@ -25,6 +26,8 @@ module hdz_sb (
     input  wire               cr_ack,
     input  wire        [15:0] cr_ang
 );
+    reg signed [3:0] ks1 = -4'sd1, ks2 = -4'sd1;
+    always @(posedge clk) {ks2, ks1} <= {ks1, kshift};
     // ---- bins into clk, one at most every two clocks
     wire in_empty;
     wire [44:0] in_head;
@@ -52,7 +55,7 @@ module hdz_sb (
     wire [39:0] ex, ep;
     hdz_sb_in sbi (
         .clk(clk), .in_v(b_v), .in_pos(b_d[44:35]), .in_re(b_d[34:23]), .in_im(b_d[22:11]), .in_off({2'b0, b_d[10:1]}),
-        .in_resync(b_d[0]), .kshift(-4'sd1), .rd_bank(rd_bank), .rd_addr(rd_addr), .rd_re(rd_re), .rd_im(rd_im),
+        .in_resync(b_d[0]), .kshift(ks2), .rd_bank(rd_bank), .rd_addr(rd_addr), .rd_re(rd_re), .rd_im(rd_im),
         .lut_addr(lut_addr), .lut_q(lut_q), .done(done), .done_bank(done_bank), .done_coherent(done_coh),
         .num_re(nre), .num_im(nim), .ex(ex), .ep(ep));
     wire slot_v, sym_v, sym_hi, sym_data, sym_frame, sym_special;

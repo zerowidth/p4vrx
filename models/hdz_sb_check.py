@@ -2,7 +2,7 @@
 slots, on a capture's first symbols. With --top, hdz_sb.v as hdz_top runs it, through its clock crossings and bus
 words.
 
-    uv run --with numpy python models/hdz_sb_check.py CAPTURE_PREFIX [symbols] [--top]
+    uv run --with numpy python models/hdz_sb_check.py CAPTURE_PREFIX [symbols] [--top] [--kshift=N]
 """
 import os
 import subprocess
@@ -38,7 +38,8 @@ def parse_words(words):
     return syms
 
 
-def main(prefix, nsym=1400, top=False):
+def main(prefix, nsym=1400, top=False, kshift=-1):
+    S.K_SHIFT = kshift
     i, q = F.lanes(prefix.removesuffix(".bin"), nsym * 1564 + 200_000)
     tr = {}
     F.front(i, q, gain=F.load_gain(), trace=tr)
@@ -56,7 +57,7 @@ def main(prefix, nsym=1400, top=False):
         for h in ("hdz_nco.hex", "hdz_recip.hex"):
             os.symlink(os.path.join(ROOT, "fpga/rtl", h), os.path.join(d, "fpga/rtl", h))
         tb = "fpga/sim/hdz_sb_top_tb.v" if top else "fpga/sim/hdz_sb_tb.v"
-        subprocess.run(["iverilog", "-g2012", "-I", os.path.join(ROOT, "fpga/rtl"), "-o", os.path.join(d, "tb"),
+        subprocess.run(["iverilog", "-g2012", f"-DKSHIFT=({'-' if kshift < 0 else ''}4'sd{abs(kshift)})", "-I", os.path.join(ROOT, "fpga/rtl"), "-o", os.path.join(d, "tb"),
                         os.path.join(ROOT, tb)] + [os.path.join(ROOT, "fpga/rtl", r) for r in (TOP_RTL if top else RTL)],
                        check=True)
         r = subprocess.run(["vvp", "-n", "tb"], cwd=d, check=True, capture_output=True, text=True)
@@ -97,5 +98,6 @@ def main(prefix, nsym=1400, top=False):
 
 
 if __name__ == "__main__":
+    ks = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--kshift=")), -1)
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    sys.exit(main(args[0], *(int(a) for a in args[1:2]), top="--top" in sys.argv) and 1)
+    sys.exit(main(args[0], *(int(a) for a in args[1:2]), top="--top" in sys.argv, kshift=ks) and 1)

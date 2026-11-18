@@ -1,3 +1,6 @@
+`ifndef KSHIFT
+`define KSHIFT (-4'sd1)
+`endif
 // Feeds hdz_sb_in and hdz_sb_pass the symbols in hdz_sb_in.txt ("off resync" then 1,024 "re im" lines a symbol, in
 // the FFT's output order), a bin each 27 MS/s sample on a CLK MHz clock (1,056 samples a symbol), and writes each
 // symbol's flags ("t hi data frame special off nslots") and slots to hdz_sb_out.txt, for models/hdz_sb_check.py.
@@ -19,7 +22,7 @@ module hdz_sb_tb;
     wire signed [39:0] nre, nim;
     wire [39:0] ex, ep;
     hdz_sb_in sbi (.clk(clk), .in_v(in_v), .in_pos(pos), .in_re(re), .in_im(im), .in_off(off), .in_resync(resync),
-                   .kshift(-4'sd1), .rd_bank(rd_bank), .rd_addr(rd_addr), .rd_re(rd_re), .rd_im(rd_im), .lut_addr(lut_addr),
+                   .kshift(`KSHIFT), .rd_bank(rd_bank), .rd_addr(rd_addr), .rd_re(rd_re), .rd_im(rd_im), .lut_addr(lut_addr),
                    .lut_q(lut_q), .done(done), .done_bank(done_bank), .done_coherent(done_coh), .num_re(nre), .num_im(nim), .ex(ex), .ep(ep));
     wire slot_v, sym_v, sym_hi, sym_data, sym_frame, sym_special, busy;
     wire [3:0] slot;

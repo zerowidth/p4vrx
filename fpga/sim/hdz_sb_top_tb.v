@@ -1,3 +1,6 @@
+`ifndef KSHIFT
+`define KSHIFT (-4'sd1)
+`endif
 // hdz_sb as hdz_top runs it: the symbols in hdz_sb_in.txt (as hdz_sb_tb.v) come in on clk40 at the front end's
 // 27 MS/s pace, stage B runs on 67.5 MHz, and the bus takes a word every third clk40; every word taken goes to
 // hdz_sb_words.txt as hex, for models/hdz_sb_check.py --top.
@@ -16,7 +19,7 @@ module hdz_sb_top_tb;
     wire cr_req, cr_ack;
     wire signed [15:0] cr_x, cr_y;
     wire [15:0] cr_ang;
-    hdz_sb dut (.clk40(clk40), .in_v(in_v), .in_pos(pos), .in_re(re), .in_im(im), .in_off(off), .in_resync(resync),
+    hdz_sb dut (.clk40(clk40), .in_v(in_v), .in_pos(pos), .in_re(re), .in_im(im), .in_off(off), .in_resync(resync), .kshift(`KSHIFT),
                 .take(third == 2), .word(word), .clk(clk), .overrun(overrun), .symbols(symbols), .cr_req(cr_req),
                 .cr_x(cr_x), .cr_y(cr_y), .cr_ack(cr_ack), .cr_ang(cr_ang));
     // the CORDIC the front end lends, on clk40
