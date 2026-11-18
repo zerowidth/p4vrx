@@ -482,7 +482,7 @@ module hdz_front #(
     always @(posedge clk) begin
         out_i <= 7'h40;
         out_q <= 7'h00;
-        case (hs)
+        if (WITH_BUS) case (hs)
             0: if (!bf_empty) begin
                 if (bf_head[22]) begin
                     out_i <= 7'h40;

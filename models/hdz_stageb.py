@@ -242,7 +242,8 @@ def equalise(xr, xi, invr, invi, inve):
 
 
 def interp(k, xp, fp):
-    """np.interp on integers: clamped at the ends, linear between, rounded down."""
+    """np.interp on integers: clamped at the ends, linear between, rounded down; from each segment's upper end, so
+    a pass from the top restarts its sum at 0 at each point."""
     out = np.empty(len(k), np.int64)
     for n, kk in enumerate(k):
         if kk <= xp[0]:
@@ -251,7 +252,7 @@ def interp(k, xp, fp):
             out[n] = fp[-1]
         else:
             p = np.searchsorted(xp, kk) - 1
-            out[n] = fp[p] + (((fp[p + 1] - fp[p]) * (kk - xp[p]) * GAP_K[int(xp[p + 1] - xp[p])]) >> 16)
+            out[n] = fp[p + 1] + (((fp[p] - fp[p + 1]) * GAP_K[int(xp[p + 1] - xp[p])] * (xp[p + 1] - kk)) >> 16)
     return out
 
 

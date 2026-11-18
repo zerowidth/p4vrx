@@ -108,7 +108,7 @@ module hdz_sb (
 
     wire out_empty;
     wire [13:0] out_head;
-    async_fifo #(.WIDTH(14), .ABITS(6)) fout (
+    async_fifo #(.WIDTH(14), .ABITS(4)) fout (
         .wr_clk(clk), .wr(out_wr), .wr_data(out_d), .full(),
         .rd_clk(clk40), .rd(take), .rd_data(out_head), .empty(out_empty));
     assign word = out_empty ? 14'd0 : out_head;

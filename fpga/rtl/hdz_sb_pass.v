@@ -64,17 +64,6 @@ module hdz_sb_pass (
     function [7:0] mant(input [35:0] m, input [5:0] bl);
         mant = bl >= 9 ? m >> (bl - 9) : m << (9 - bl);
     endfunction
-    // p shifted right by sh (left if negative), to 44 bits; sat17 of it is p's shift saturated to 17 bits
-    function signed [43:0] shift44(input signed [26:0] p, input signed [7:0] sh);
-        reg [7:0] lsh;
-        begin
-            lsh = -sh;
-            if (sh >= 0) shift44 = p >>> (sh > 26 ? 5'd26 : sh[4:0]);
-            else if (sh < -16) shift44 = p == 0 ? 44'sd0 : {p[26], {43{~p[26]}}};
-            else shift44 = $signed({{17{p[26]}}, p}) <<< lsh[4:0];
-        end
-    endfunction
-
     reg ph = 0;                       // the beat's second clock
     always @(posedge clk) ph <= ~ph;
 
@@ -135,15 +124,17 @@ module hdz_sb_pass (
     reg [15:0] phi_ang = 0;
 
     // ---- the pilots' inverses, in order, shifted in at the top; per-segment records for the pass
-    reg signed [16:0] pc_r [0:23], pc_i [0:23];
-    integer k4;
-    initial for (k4 = 0; k4 < 24; k4 = k4 + 1) begin pc_r[k4] = 0; pc_i[k4] = 0; end
-    // {base re 17, base im 17, re step a bin 36, re over the gap 36, im step 36, im over the gap 36}
-    reg [177:0] rec_m [0:22];
+    (* syn_ramstyle = "block_ram" *) reg [33:0] pcm [0:31];       // {re, im}, written in pilot order
+    reg [4:0] pw = 0;
+    reg signed [16:0] pv_r = 0, pv_i = 0;     // the segment's lower pilot
+    // per segment, from its upper pilot down: {the pilot's inverse re 17, im 17; the step a bin, 2^-16, re 30, im 30}
+    (* syn_ramstyle = "block_ram" *) reg [93:0] rec_m [0:31];
     reg [4:0] rec_a = 0;
-    wire [177:0] rec_q = rec_m[rec_a];
+    reg [93:0] rec_q = 0;
+    always @(posedge clk) rec_q <= rec_m[rec_a];
     reg signed [16:0] c_hi_r = 0, c_hi_i = 0, c_lo_r = 0, c_lo_i = 0, cur_r = 0, cur_i = 0;
-    reg signed [35:0] cur_dr = 0, cur_di = 0, acc_r = 0, acc_i = 0;
+    reg signed [29:0] cur_dr = 0, cur_di = 0;
+    reg signed [35:0] acc_r = 0, acc_i = 0;
     reg [4:0] seg = 0;
 
     // ---- the once-a-symbol products, on U0 and U1 while no pass runs
@@ -161,8 +152,9 @@ module hdz_sb_pass (
     wire keep = rec && !offm;
     wire bsel = kk_abs < 300 && !is_pilot && !near_dc && kk[2:0] == 3'd4;
     // the interpolated inverse at kk
-    wire signed [35:0] ck_r = kk >= 444 ? c_hi_r : kk <= -444 ? c_lo_r : cur_r + (acc_r >>> 16);
-    wire signed [35:0] ck_i = kk >= 444 ? c_hi_i : kk <= -444 ? c_lo_i : cur_i + (acc_i >>> 16);
+    reg signed [11:0] kk_i = 0;      // the bin in S3, whose inverse goes into S4 at the beat's end
+    wire signed [35:0] ck_r = kk_i >= 444 ? c_hi_r : kk_i <= -444 ? c_lo_r : cur_r + (acc_r >>> 16);
+    wire signed [35:0] ck_i = kk_i >= 444 ? c_hi_i : kk_i <= -444 ? c_lo_i : cur_i + (acc_i >>> 16);
 
     // tag: {mode 2, act, pilot, vneg, upd, keep, bsel, bcls 2, kk 12}
     localparam TW = 22, DL = 15;
@@ -200,7 +192,6 @@ module hdz_sb_pass (
     reg signed [12:0] s1_xr = 0, s1_xi = 0;
     reg signed [15:0] s1_ir = 0, s1_ii = 0;       // 1/H; ACC: the turn by phi
     reg signed [4:0] s1_e = 0, s2_e = 0, s3_e = 0;
-    reg signed [16:0] s0_cr = 0, s0_ci = 0, s1_cr = 0, s1_ci = 0, s2_cr = 0, s2_ci = 0, s3_cr = 0, s3_ci = 0;
     reg signed [16:0] s4_cr = 0, s4_ci = 0;
     reg signed [29:0] s2_k1 = 0, s2_k2 = 0, s2_k3 = 0;
     reg signed [30:0] s3_rr = 0, s3_ri = 0;
@@ -210,14 +201,18 @@ module hdz_sb_pass (
     // E (PRE: q) from S6 on
     reg signed [16:0] s6_er = 0, s6_ei = 0, s7_er = 0, s7_ei = 0, s8_er = 0, s8_ei = 0;
     reg signed [17:0] s6_wr = 0, s6_wi = 0;
-    reg signed [17:0] w_r [7:13], w_i [7:13];
+    wire signed [17:0] w13_r, w13_i;
+    beat_delay #(.W(36), .N(7)) wdly (.clk(clk), .ph(ph), .din({s6_wr, s6_wi}), .dout({w13_r, w13_i}));
     reg signed [34:0] s7_a = 0, s7_b = 0, s7_c = 0, s7_d = 0;
     reg [33:0] s7_m1 = 0, s7_m2 = 0;
     reg signed [15:0] s8_zr = 0, s8_zi = 0;
     reg [5:0] s8_bl = 0, s9_bl = 0;
     reg signed [16:0] s9_xr = 0, s9_xi = 0, s10_xr = 0, s10_xi = 0;
     reg signed [26:0] s9_pr = 0, s9_pi = 0;
-    reg signed [43:0] s10_wr = 0, s10_wi = 0;
+    reg signed [26:0] s10_rr = 0, s10_ri = 0;
+    reg signed [16:0] s10_lr = 0, s10_li = 0;
+    reg signed [7:0] s10_sh = 0;
+    reg s10_or = 0, s10_oi = 0, s10_zr = 0, s10_zi = 0, s10_sr = 0, s10_si = 0;
     reg signed [16:0] s11_ur = 0, s11_ui = 0, s11_xr = 0, s11_xi = 0;
     reg signed [35:0] s12_k1 = 0, s12_k2 = 0, s12_k3 = 0;
     reg signed [21:0] s13_gr = 0, s13_gi = 0;
@@ -281,6 +276,10 @@ module hdz_sb_pass (
 
     wire signed [15:0] e1_r = sat16(s3_rr >>> (15 + s3_e)), e1_i = sat16(s3_ri >>> (15 + s3_e));
     wire signed [7:0] u_sh = mode == M_PRE ? 8'sd14 : mode == M_ACC ? 8'sd20 : 8'sd16;
+    // u's shift: right by u_n when not negative, left by u_l when it is
+    wire signed [7:0] u_shift = $signed({2'b0, s9_bl}) - u_sh;
+    wire [4:0] u_n = u_shift > 26 ? 5'd26 : u_shift[4:0];
+    wire [7:0] u_l = -u_shift;
     // |E|^2 (PRE: |q|^2) and its table index (S7)
     wire [34:0] e_m = s7_m1 + s7_m2;
     wire [5:0] em_bl = bitlen(e_m == 0 ? 36'd1 : {1'b0, e_m});
@@ -321,26 +320,20 @@ module hdz_sb_pass (
             s1_xi <= rd_im;
             if (mode == M_ACC) {s1_ir, s1_ii, s1_e} <= {{4{lc_phi[11]}}, lc_phi, {4{ls_phi[11]}}, ls_phi, 5'd0};
             else {s1_ir, s1_ii, s1_e} <= invq;
-            s1_cr <= s0_cr;
-            s1_ci <= s0_ci;
             // S1: e1's products (ACC: the turn's)
             s2_k1 <= uh[0];
             s2_k2 <= uh[1];
             s2_k3 <= up[0];
             s2_e <= s1_e;
-            s2_cr <= s1_cr;
-            s2_ci <= s1_ci;
             // S2
             s3_rr <= s2_k1 - s2_k3;
             s3_ri <= s2_k1 + s2_k2;
             s3_e <= s2_e;
-            s3_cr <= s2_cr;
-            s3_ci <= s2_ci;
             // S3: e1; PRE: q = e1 v
             s4_e1r <= e1_r;
             s4_e1i <= e1_i;
-            s4_cr <= s3_cr;
-            s4_ci <= s3_ci;
+            s4_cr <= sat17(ck_r);
+            s4_ci <= sat17(ck_i);
             s4_qr <= `T_VNEG(tag[3]) ? -e1_r : e1_r;
             s4_qi <= `T_VNEG(tag[3]) ? -e1_i : e1_i;
             // S4: E's products; the tap's read address
@@ -364,9 +357,6 @@ module hdz_sb_pass (
             s7_m2 <= up[6];
             s7_er <= s6_er;
             s7_ei <= s6_ei;
-            w_r[7] <= s6_wr;
-            w_i[7] <= s6_wi;
-            for (kd = 8; kd <= 13; kd = kd + 1) begin w_r[kd] <= w_r[kd - 1]; w_i[kd] <= w_i[kd - 1]; end
             if (st == S_FIT) for (kd = 0; kd < 4; kd = kd + 1) bsum[kd] <= 0;
             else if (`T_MODE(tag[7]) == M_MAIN && `T_BSEL(tag[7])) bsum[`T_BCLS(tag[7])] <= bsum[`T_BCLS(tag[7])] + emag;
             // S7: z; the reciprocal's table index
@@ -398,12 +388,21 @@ module hdz_sb_pass (
             end
             // S9, S10: u = 2^24 conj(E) / |E|^2 (PRE: the pilot's inverse, 2^22 / q; ACC: 1/H, 2^28 / H at 15 bits),
             // shifted, then saturated to 17 bits
-            s10_wr <= shift44(s9_pr, $signed({2'b0, s9_bl}) - u_sh);
-            s10_wi <= shift44(s9_pi, $signed({2'b0, s9_bl}) - u_sh);
+            s10_sh <= u_shift;
+            s10_rr <= s9_pr >>> u_n;
+            s10_ri <= s9_pi >>> u_n;
+            s10_lr <= s9_pr[16:0] << u_l[4:0];
+            s10_li <= s9_pi[16:0] << u_l[4:0];
+            s10_or <= u_shift < -16 || {2'b0, bitlen({9'd0, s9_pr[26] ? ~s9_pr : s9_pr})} + u_l > 16;
+            s10_oi <= u_shift < -16 || {2'b0, bitlen({9'd0, s9_pi[26] ? ~s9_pi : s9_pi})} + u_l > 16;
+            s10_zr <= s9_pr == 0;
+            s10_zi <= s9_pi == 0;
+            s10_sr <= s9_pr[26];
+            s10_si <= s9_pi[26];
             s10_xr <= s9_xr;
             s10_xi <= s9_xi;
-            s11_ur <= sat17(s10_wr);
-            s11_ui <= sat17(s10_wi);
+            s11_ur <= s10_sh >= 0 ? sat17(s10_rr) : s10_zr ? 17'sd0 : s10_or ? {s10_sr, {16{~s10_sr}}} : s10_lr;
+            s11_ui <= s10_sh >= 0 ? sat17(s10_ri) : s10_zi ? 17'sd0 : s10_oi ? {s10_si, {16{~s10_si}}} : s10_li;
             s11_xr <= s10_xr;
             s11_xi <= s10_xi;
             // S11: the step's products, err u
@@ -415,8 +414,8 @@ module hdz_sb_pass (
             s13_gi <= (s12_k1 + s12_k2) >>> 14;
             // S13: the tap
             if (`T_MODE(tag[13]) == M_MAIN && `T_UPD(tag[13]) && tracking) begin
-                wr_m[`T_ADDR(tag[13])] <= sat18(w_r[13] + s13_gr);
-                wi_m[`T_ADDR(tag[13])] <= sat18(w_i[13] + s13_gi);
+                wr_m[`T_ADDR(tag[13])] <= sat18(w13_r + s13_gr);
+                wi_m[`T_ADDR(tag[13])] <= sat18(w13_i + s13_gi);
             end
 
             // ACC S0
@@ -467,12 +466,19 @@ module hdz_sb_pass (
     // ---- the sequencer: steps at the end of a beat; sb_done, pilot inverses and the CORDIC are caught every clock
     // the coherence test's operands, shifted together until all are under 2^17 (judged on magnitudes)
     reg signed [27:0] da = 0, db = 0;
-    reg [27:0] dma = 0, dmb = 0, dce = 0, dcp = 0;
-    wire dec_big = dma[27:17] != 0 || dmb[27:17] != 0 || dce[27:17] != 0 || dcp[27:17] != 0;
-    wire nx_big = (nx < 0 ? -nx : nx) >= 40'sd32768 || (ny < 0 ? -ny : ny) >= 40'sd32768;
-    reg signed [47:0] p_aa = 0;
-    wire signed [47:0] v0w = v0;
-    wire signed [47:0] v23 = (v0w <<< 4) + (v0w <<< 2) + (v0w <<< 1) + v0w;     // 23 v0 without a multiplier
+    reg [27:0] dce = 0, dcp = 0;
+    wire dec_big = big17(da) || big17(db) || dce[27:17] != 0 || dcp[27:17] != 0;
+    // |v| >= 2^15: v's bits from 15 up don't all match, or v is -2^15
+    function big15(input signed [39:0] v);
+        big15 = !(&v[39:15] || ~|v[39:15]) || (&v[39:15] && v[14:0] == 0);
+    endfunction
+    function big17(input signed [27:0] v);
+        big17 = !(&v[27:17] || ~|v[27:17]) || (&v[27:17] && v[16:0] == 0);
+    endfunction
+    wire nx_big = big15(nx) || big15(ny);
+    reg signed [36:0] p_aa = 0;
+    wire signed [43:0] v0w = v0, p_aa6 = {p_aa, 6'd0};
+    wire signed [43:0] v23 = (v0w <<< 4) + (v0w <<< 2) + (v0w <<< 1) + v0w;     // 23 v0 without a multiplier
     wire [31:0] tf = t - frame_b;
     wire [31:0] t_o0 = t - o0_b;
     reg signed [15:0] cm [0:3];
@@ -481,8 +487,9 @@ module hdz_sb_pass (
     reg [1:0] best = 0;
     integer kt;
     reg [4:0] fq = 0;
-    wire signed [17:0] dcr = pc_r[1] - pc_r[0], dci = pc_i[1] - pc_i[0];
-    reg signed [35:0] t_dr = 0, t_ar = 0;
+    reg [33:0] pcur = 0;
+    always @(posedge clk) pcur <= pcm[fq + 1'd1];
+    wire signed [16:0] pcur_r = pcur[33:17], pcur_i = pcur[16:0];
     always @(posedge clk) begin
         sym_v <= 0;
         c_start <= 0;
@@ -496,11 +503,26 @@ module hdz_sb_pass (
             q_ep <= ep;
         end
         if (c_done) begin phi_got <= 1; phi_ang <= c_ang; end
-        // PRE S11: the pilot's inverse shifted in at the top; S_FIT shifts the same way
-        if (ph && (`T_MODE(tag[11]) == M_PRE || st == S_FIT && step == 2)) begin
-            for (kt = 0; kt < 23; kt = kt + 1) begin pc_r[kt] <= pc_r[kt + 1]; pc_i[kt] <= pc_i[kt + 1]; end
-            pc_r[23] <= s11_ur;
-            pc_i[23] <= s11_ui;
+        // PRE S11: the pilot's inverse, in order; the first and last also kept for the ends
+        if (ph && `T_MODE(tag[11]) == M_PRE) begin
+            pcm[pw] <= {s11_ur, s11_ui};
+            pw <= pw + 1'd1;
+            if (pw == 0) begin c_lo_r <= s11_ur; c_lo_i <= s11_ui; pv_r <= s11_ur; pv_i <= s11_ui; end
+            if (pw == 23) begin c_hi_r <= s11_ur; c_hi_i <= s11_ui; end
+        end
+        // the interpolation follows the bins into S4
+        if (ph && `T_MODE(tag[3]) == M_MAIN) begin
+            kk_i <= kk_i - 1'd1;
+            if (kk_i - 1 == cont_pos(seg) && seg != 0) begin
+                seg <= seg - 1'd1;
+                {cur_r, cur_i, cur_dr, cur_di} <= rec_q;
+                acc_r <= 0;
+                acc_i <= 0;
+                rec_a <= rec_a - 1'd1;
+            end else begin
+                acc_r <= acc_r + cur_dr;
+                acc_i <= acc_i + cur_di;
+            end
         end
         if (ph) case (st)
             S_IDLE: if (pending) begin
@@ -511,8 +533,6 @@ module hdz_sb_pass (
                 ny <= q_im;
                 da <= q_re >>> 12;
                 db <= q_im >>> 12;
-                dma <= (q_re < 0 ? -q_re : q_re) >> 12;
-                dmb <= (q_im < 0 ? -q_im : q_im) >> 12;
                 dce <= q_ex >> 12;
                 dcp <= q_ep >> 12;
                 st <= S_DEC;
@@ -522,8 +542,6 @@ module hdz_sb_pass (
                 0: if (dec_big) begin
                     da <= da >>> 1;
                     db <= db >>> 1;
-                    dma <= dma >> 1;
-                    dmb <= dmb >> 1;
                     dce <= dce >> 1;
                     dcp <= dcp >> 1;
                 end else begin
@@ -541,9 +559,9 @@ module hdz_sb_pass (
                     step <= 2;
                 end
                 2: begin
-                    hi <= coh && (p_aa <<< 6) > v23;
+                    hi <= coh && p_aa6 > v23;
                     sym_t <= t;
-                    if (coh && (p_aa <<< 6) > v23) begin
+                    if (coh && p_aa6 > v23) begin
                         clear_z <= run == 0;
                         if (run == 0) phi <= 0;
                         step <= 0;
@@ -563,6 +581,7 @@ module hdz_sb_pass (
                             boost_on <= !o0_ok && (coh && run >= RUN_MIN || tf < ND);
                             mode <= M_PRE;
                             pq <= 0;
+                            pw <= 0;
                             kk <= cont_pos(0);
                             st <= S_ISSUE;
                         end else st <= S_EMIT;
@@ -599,23 +618,11 @@ module hdz_sb_pass (
                 rd_addr <= kk[9:0] + 10'd512;
                 z_addr <= kk[9:0] + 10'd512;
                 tag0 <= {mode, act || mode == M_PRE, is_pilot, cont_neg(pq) && is_pilot, upd, keep, bsel, kk[4:3], kk};
-                s0_cr <= sat17(ck_r);
-                s0_ci <= sat17(ck_i);
                 if (mode == M_PRE) begin
                     if (pq == 23) begin st <= S_DRAIN; drain <= 0; end
                     else begin pq <= pq + 1'd1; kk <= cont_pos(pq + 1'd1); end
                 end else begin
                     if (is_pilot && pq != 0) pq <= pq - 1'd1;
-                    if (mode == M_MAIN) begin
-                        if (kk - 1 == cont_pos(seg) && seg != 0) begin
-                            seg <= seg - 1'd1;
-                            {cur_r, cur_i, cur_dr, acc_r, cur_di, acc_i} <= rec_q;
-                            rec_a <= rec_a - 1'd1;
-                        end else begin
-                            acc_r <= acc_r - cur_dr;
-                            acc_i <= acc_i - cur_di;
-                        end
-                    end
                     if (kk == -444) begin st <= S_DRAIN; drain <= 0; end
                     else kk <= kk - 1'd1;
                 end
@@ -630,37 +637,28 @@ module hdz_sb_pass (
                 endcase
             end
             S_FIT: case (step)
-                // per segment, from its lower pilot: the inverse's step a bin and over the gap, in 2^-16
+                // per segment: its upper pilot's inverse, and the step a bin down from it, in 2^-16
                 0: begin
-                    if (fq == 0) begin
-                        c_lo_r <= pc_r[0];
-                        c_lo_i <= pc_i[0];
-                        c_hi_r <= pc_r[23];
-                        c_hi_i <= pc_i[23];
-                    end
-                    v0a <= dcr;
+                    v0a <= pv_r - pcur_r;
                     v0b <= gap_k(fq);
-                    v1a <= dcr;
-                    v1b <= gap_gk(fq);
+                    v1a <= pv_i - pcur_i;
+                    v1b <= gap_k(fq);
                     step <= 1;
                 end
                 1: begin
-                    t_dr <= v0;
-                    t_ar <= v1;
-                    v0a <= dci;
-                    v0b <= gap_k(fq);
-                    v1a <= dci;
-                    v1b <= gap_gk(fq);
-                    step <= 2;
-                end
-                2: begin
-                    rec_m[fq] <= {pc_r[0], pc_i[0], t_dr, t_ar, v0, v1};
-                    if (fq == 22) begin rec_a <= 22; step <= 3; end
+                    rec_m[fq] <= {pcur_r, pcur_i, v0[29:0], v1[29:0]};
+                    pv_r <= pcur_r;
+                    pv_i <= pcur_i;
+                    if (fq == 22) begin rec_a <= 22; step <= 2; end
                     else begin fq <= fq + 1'd1; step <= 0; end
                 end
+                2: step <= 3;      // the record's read
                 3: begin
+                    kk_i <= 444;
                     seg <= 22;
-                    {cur_r, cur_i, cur_dr, acc_r, cur_di, acc_i} <= rec_q;
+                    {cur_r, cur_i, cur_dr, cur_di} <= rec_q;
+                    acc_r <= 0;
+                    acc_i <= 0;
                     rec_a <= 21;
                     pq <= 23;
                     kk <= 444;
