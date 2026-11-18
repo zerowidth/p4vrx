@@ -82,12 +82,13 @@ module hdz_sb_pass (
     end
 
     // ---- symbol state
-    reg [31:0] t = 0;
+    reg [11:0] t = 0;
+    reg [9:0] since = 0;              // symbols since the frame began, to 1023
+    reg [1:0] o0_ph = 0;              // symbols since o0 was set, mod 4
     reg [7:0] run = 0;
     reg [15:0] phi = 0;
     reg have_h = 0;
     reg ib = 0;                       // 1/H's current bank
-    reg [31:0] frame_b = 0, o0_b = 0;
     reg o0_ok = 0;
     reg [4:0] o0 = 0;
     reg signed [29:0] score [0:3];
@@ -95,12 +96,9 @@ module hdz_sb_pass (
     initial for (k1 = 0; k1 < 4; k1 = k1 + 1) score[k1] = 0;
     reg hi = 0, tracking = 0, boost_on = 0, clear_z = 0;
     reg [4:0] off = 0;
-    reg [31:0] j = 0;
+    reg [9:0] j = 0;
     reg signed [11:0] lc_phi = 0, ls_phi = 0;
     reg coh = 0, pending = 0;
-    reg q_bank = 0, q_coh = 0;
-    reg signed [39:0] q_re = 0, q_im = 0;
-    reg [39:0] q_ex = 0, q_ep = 0;
 
     // ---- the sequencer's state
     localparam S_IDLE = 0, S_DEC = 1, S_PHI = 2, S_PHIW = 3, S_PHIL = 4, S_ISSUE = 5, S_DRAIN = 6, S_FIT = 7,
@@ -476,11 +474,8 @@ module hdz_sb_pass (
         big17 = !(&v[27:17] || ~|v[27:17]) || (&v[27:17] && v[16:0] == 0);
     endfunction
     wire nx_big = big15(nx) || big15(ny);
-    reg signed [36:0] p_aa = 0;
-    wire signed [43:0] v0w = v0, p_aa6 = {p_aa, 6'd0};
-    wire signed [43:0] v23 = (v0w <<< 4) + (v0w <<< 2) + (v0w <<< 1) + v0w;     // 23 v0 without a multiplier
-    wire [31:0] tf = t - frame_b;
-    wire [31:0] t_o0 = t - o0_b;
+    reg signed [43:0] p_aa = 0;       // |a + jb|^2 64 less 23 ce cp, a term a beat
+    wire signed [43:0] v0w = v0;
     reg signed [15:0] cm [0:3];
     reg signed [17:0] bval [0:3];
     reg signed [29:0] best_v = 0;
@@ -493,15 +488,8 @@ module hdz_sb_pass (
     always @(posedge clk) begin
         sym_v <= 0;
         c_start <= 0;
-        if (sb_done) begin
-            pending <= 1;
-            q_bank <= sb_bank;
-            q_coh <= sb_coherent;
-            q_re <= num_re;
-            q_im <= num_im;
-            q_ex <= ex;
-            q_ep <= ep;
-        end
+        // hdz_sb_in holds the sums until its next symbol ends, a symbol after this one
+        if (sb_done) pending <= 1;
         if (c_done) begin phi_got <= 1; phi_ang <= c_ang; end
         // PRE S11: the pilot's inverse, in order; the first and last also kept for the ends
         if (ph && `T_MODE(tag[11]) == M_PRE) begin
@@ -527,14 +515,14 @@ module hdz_sb_pass (
         if (ph) case (st)
             S_IDLE: if (pending) begin
                 pending <= 0;
-                rd_bank <= q_bank;
-                coh <= q_coh;
-                nx <= q_re;
-                ny <= q_im;
-                da <= q_re >>> 12;
-                db <= q_im >>> 12;
-                dce <= q_ex >> 12;
-                dcp <= q_ep >> 12;
+                rd_bank <= sb_bank;
+                coh <= sb_coherent;
+                nx <= num_re;
+                ny <= num_im;
+                da <= num_re >>> 12;
+                db <= num_im >>> 12;
+                dce <= ex >> 12;
+                dcp <= ep >> 12;
                 st <= S_DEC;
                 step <= 0;
             end
@@ -553,15 +541,19 @@ module hdz_sb_pass (
                     step <= 1;
                 end
                 1: begin
-                    p_aa <= v0 + v1;
+                    p_aa <= (v0 + v1) <<< 6;
                     v0a <= dce;
                     v0b <= dcp;
                     step <= 2;
                 end
-                2: begin
-                    hi <= coh && p_aa6 > v23;
-                    sym_t <= t;
-                    if (coh && p_aa6 > v23) begin
+                2: begin p_aa <= p_aa - (v0w <<< 4); step <= 3; end
+                3: begin p_aa <= p_aa - (v0w <<< 2); step <= 4; end
+                4: begin p_aa <= p_aa - (v0w <<< 1); step <= 5; end
+                5: begin p_aa <= p_aa - v0w; step <= 6; end
+                6: begin
+                    hi <= coh && p_aa > 0;
+                    sym_t <= {20'd0, t};
+                    if (coh && p_aa > 0) begin
                         clear_z <= run == 0;
                         if (run == 0) phi <= 0;
                         step <= 0;
@@ -569,16 +561,16 @@ module hdz_sb_pass (
                     end else begin
                         sym_frame <= coh && run >= RUN_MIN;
                         if (coh && run >= RUN_MIN) begin
-                            frame_b <= t;
+                            since <= 0;
                             have_h <= 1;
                             ib <= ~ib;
                         end
                         run <= 0;
                         tracking <= o0_ok;
-                        off <= (o0 - {t_o0[1:0], 3'd0}) & 5'd31;
+                        off <= (o0 - {o0_ph, 3'd0}) & 5'd31;
                         if (have_h || (coh && run >= RUN_MIN)) begin
-                            j <= coh && run >= RUN_MIN ? 0 : tf;
-                            boost_on <= !o0_ok && (coh && run >= RUN_MIN || tf < ND);
+                            j <= coh && run >= RUN_MIN ? 10'd0 : since;
+                            boost_on <= !o0_ok && (coh && run >= RUN_MIN || since < ND);
                             mode <= M_PRE;
                             pq <= 0;
                             pw <= 0;
@@ -703,7 +695,7 @@ module hdz_sb_pass (
                     if (boost_on && j == ND - 1) begin
                         o0 <= 5'd4 + {best, 3'd0};
                         o0_ok <= 1;
-                        o0_b <= frame_b;
+                        o0_ph <= j[1:0];
                     end
                     st <= S_EMIT;
                 end
@@ -716,6 +708,8 @@ module hdz_sb_pass (
                 sym_special <= !hi && have_h && tracking && n_spec > 0;
                 sym_off <= off;
                 t <= t + 1'd1;
+                since <= since == 10'd1023 ? since : since + 1'd1;
+                o0_ph <= o0_ph + 1'd1;
                 mode <= M_NONE;
                 st <= S_IDLE;
             end

@@ -66,8 +66,10 @@ module hdz_front #(
     integer ki;
     initial for (ki = 0; ki < 8; ki = ki + 1) begin sr_i[ki] = 0; sr_q[ki] = 0; end
     integer ks;
-    reg [31:0] xi_n = 0;      // index of the next xd sample
-    reg [31:0] next_i0 = 0;
+    // sample indices in 20 bits, wrapping: compares are of differences, so 2^19 samples either way is room enough
+    reg [19:0] xi_n = 0;      // index of the next xd sample
+    reg [19:0] next_i0 = 0;
+    wire [19:0] ni4 = next_i0 + 3'd4;
     reg [4:0] ph = 0, emit_ph = 0;
     reg emit = 0;
     always @(posedge clk) begin
@@ -77,7 +79,7 @@ module hdz_front #(
             sr_i[0] <= xd_i;
             sr_q[0] <= xd_q;
             xi_n <= xi_n + 1;
-            if (xi_n == next_i0 + 4) begin
+            if (xi_n == ni4) begin
                 emit <= 1;
                 emit_ph <= ph;
                 if (ph + 13 < 27) begin next_i0 <= next_i0 + 1; ph <= ph + 13; end
@@ -97,7 +99,6 @@ module hdz_front #(
     end
     reg y_v = 0;
     reg signed [16:0] y_i = 0, y_q = 0;
-    reg [31:0] ny = 0;        // index of the next y sample
     always @(posedge clk) begin
         y_v <= emit;
         if (emit) begin
@@ -105,7 +106,7 @@ module hdz_front #(
             y_q <= acc_q >>> 4;
         end
     end
-    reg [31:0] yn = 0;        // index of the y sample in y_i/y_q while y_v
+    reg [19:0] yn = 0;        // index of the y sample in y_i/y_q while y_v
     reg [10:0] ymod = 0;      // yn mod 1056
     always @(posedge clk) if (y_v) begin
         yn <= yn + 1;
@@ -120,10 +121,21 @@ module hdz_front #(
     wire [15:0] ya;
     ce_ring #(.WIDTH(16), .DEPTH(1024), .ABITS(10)) dly_y (.clk(clk), .ce(y_v), .wdata({b_i, b_q}), .rdata(ya));
     wire signed [7:0] a_i = ya[15:8], a_q = ya[7:0];
-    wire signed [8:0] cd_ab = b_i - b_q, cd_aq = a_q - a_i, cd_nb = -b_q, cd_s = a_i + a_q;
-    wire signed [17:0] ck1 = a_i * cd_ab, ck2 = b_i * cd_aq, ck3 = cd_nb * cd_s;
+    // two in logic and one on a MULT18 (10-bit operands): the DSP macros that take the resampler's 9x9s have no
+    // room for more
+    function signed [17:0] mul8x9(input signed [7:0] x, input signed [8:0] y);
+        integer b;
+        begin
+            mul8x9 = -($signed({{9{y[8]}}, y}) <<< 7) * x[7];
+            for (b = 0; b < 7; b = b + 1) if (x[b]) mul8x9 = mul8x9 + ($signed({{9{y[8]}}, y}) <<< b);
+        end
+    endfunction
+    wire signed [9:0] cd_nb = -b_q, cd_s = a_i + a_q;
+    wire signed [8:0] cd_ab = b_i - b_q, cd_aq = a_q - a_i;
+    wire signed [17:0] ck1 = mul8x9(a_i, cd_ab), ck2 = mul8x9(b_i, cd_aq);
+    wire signed [19:0] ck3 = cd_nb * cd_s;
     reg c1_v = 0;
-    reg [31:0] c1_n = 0;
+    reg [19:0] c1_n = 0;
     reg signed [16:0] pr_i = 0, pr_q = 0;
     always @(posedge clk) begin
         c1_v <= y_v;
@@ -137,7 +149,7 @@ module hdz_front #(
     wire [33:0] pr_old;
     ce_ring #(.WIDTH(34), .DEPTH(32), .ABITS(5)) dly_p (.clk(clk), .ce(c1_v), .wdata({pr_i, pr_q}), .rdata(pr_old));
     reg c2_v = 0;
-    reg [31:0] c2_n = 0;
+    reg [19:0] c2_n = 0;
     reg signed [22:0] s_i = 0, s_q = 0;
     wire signed [22:0] s_i_n = s_i + pr_i - $signed(pr_old[33:17]), s_q_n = s_q + pr_q - $signed(pr_old[16:0]);
     always @(posedge clk) begin
@@ -152,7 +164,9 @@ module hdz_front #(
     wire [23:0] mag = abs_i > abs_q ? abs_i + (abs_q >> 1) : abs_q + (abs_i >> 1);
 
     // ---- Fold over 1056 positions for 64 symbols; the last symbol finds the first maximum
-    wire fold_ce = c2_v && c2_n >= FIRST;
+    reg fold_go = 0;          // c2_n has reached FIRST (it wraps after)
+    always @(posedge clk) if (c2_v && c2_n == FIRST) fold_go <= 1;
+    wire fold_ce = c2_v && (fold_go || c2_n == FIRST);
     reg [10:0] fj = 0;
     reg [5:0] fsym = 0;
     wire [10:0] fj_next = fj == SYM - 1 ? 11'd0 : fj + 1'd1;
@@ -175,7 +189,7 @@ module hdz_front #(
     wire signed [35:0] cs_i_n = cs_i + (hit ? s_i : 23'sd0), cs_q_n = cs_q + (hit ? s_q : 23'sd0);
     reg ph_pend = 0, st_go = 0;
     reg signed [35:0] cfo_i = 0, cfo_q = 0;
-    reg [31:0] ph_at = 0, st_at = 0;
+    reg [19:0] ph_at = 0, st_at = 0;
     reg [10:0] ph_val = 0;
     always @(posedge clk) begin
         st_go <= 0;
@@ -259,10 +273,11 @@ module hdz_front #(
     // ---- NCO, and the symbol schedule, both on y samples
     reg [31:0] nco = 0, step = 0;
     reg cfo_ok = 0;
-    assign st_take = y_v && st_pend && yn >= st_at;
+    wire [19:0] st_d = yn - st_at, ph_d = yn - ph_at;
+    assign st_take = y_v && st_pend && !st_d[19];
     wire [31:0] step_eff = st_take ? st_new : step;
     wire cfo_eff = cfo_ok || st_take;
-    assign ph_take = y_v && ph_pend && yn >= ph_at;
+    assign ph_take = y_v && ph_pend && !ph_d[19];
     reg [10:0] phase = 0;
     reg ph_ok = 0;
     wire [10:0] phase_eff = ph_take ? ph_val : phase;
@@ -271,7 +286,7 @@ module hdz_front #(
     reg [23:0] lut_q = 0;
     always @(posedge clk) lut_q <= lut[nco[31:22]];
     reg z1_v = 0;
-    reg [31:0] z1_n = 0;
+    reg [19:0] z1_n = 0;
     reg signed [16:0] z1_i = 0, z1_q = 0;
     always @(posedge clk) begin
         z1_v <= y_v;
@@ -290,7 +305,7 @@ module hdz_front #(
     wire signed [29:0] zk1 = lc * (z1_i + z1_q), zk2 = z1_i * (ls - lc), zk3 = z1_q * (lc + ls);
     wire signed [29:0] zr = zk1 - zk3 + 30'sd1024, zi = zk1 + zk2 + 30'sd1024;
     reg z_v = 0;
-    reg [31:0] z_n = 0;
+    reg [19:0] z_n = 0;
     reg signed [18:0] z_i = 0, z_q = 0;
     always @(posedge clk) begin
         z_v <= z1_v;
@@ -303,14 +318,14 @@ module hdz_front #(
 
     // Schedule: at the tentative start t, the newest phase moves it by d (|d| <= 16) or resyncs to it.
     reg running = 0;
-    reg [31:0] t_tent = 0, w_start = 0;
+    reg [19:0] t_tent = 0, w_start = 0;
     reg w_set = 0;
     reg [11:0] count = 0;
     reg [13:0] off = 0;
     wire [10:0] dm = phase_eff >= ymod ? phase_eff - ymod : phase_eff + SYM - ymod;   // (phase - t) mod 1056
     wire signed [11:0] dsg = dm >= SYM / 2 ? $signed({1'b0, dm}) - SYM : $signed({1'b0, dm});
     wire near = dsg <= NEAR && dsg >= -NEAR;
-    wire [31:0] t_fin = near ? t_tent + {{20{dsg[11]}}, dsg} : t_tent + dm;
+    wire [19:0] t_fin = near ? t_tent + {{8{dsg[11]}}, dsg} : t_tent + dm;
     reg [27:0] hq [0:3];      // {cfo_ok, resync, count, off}
     reg [1:0] hq_w = 0, hq_r = 0;
     always @(posedge clk) begin
@@ -331,7 +346,8 @@ module hdz_front #(
     end
 
     // ---- FFT on the window's 1,024 samples
-    wire in_win = w_set && z_n >= w_start && z_n < w_start + N;
+    wire [19:0] z_d = z_n - w_start;
+    wire in_win = w_set && z_d < N;
     wire fft_ce = z_v && in_win;
     wire [9:0] fft_pos = z_n - w_start;
     function signed [17:0] sat18(input signed [20:0] v);
