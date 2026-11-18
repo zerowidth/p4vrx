@@ -39,11 +39,11 @@ RUN_MIN = 10
 UNIT = 2048                     # 16-QAM at unit mean power is +-1 and +-3 over sqrt(10)... levels A, 2A below
 A = round(UNIT / np.sqrt(5))    # 916
 MU_SHIFT = 4
-SAT = 1 << 23                   # Z, E, z and the taps are 24-bit registers in the RTL, saturating
 
 
-def sat(v):
-    return np.clip(v, -SAT, SAT - 1)
+def sat(v, bits):
+    """Saturate to a signed register of `bits` bits, as the RTL does: each product then fits one 18x18 multiplier."""
+    return np.clip(v, -(1 << (bits - 1)), (1 << (bits - 1)) - 1)
 
 
 def lfsr(first32, n, invert):
@@ -145,8 +145,7 @@ def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False, trace=N
             ni = int(np.sum((xi * pr - xr * pi)[ACTIVE]))
             ex = int(np.sum((xr * xr + xi * xi)[ACTIVE]))
             ep = int(np.sum((pr * pr + pi * pi)[ACTIVE]))
-            a, b, ce, cp = nr >> 12, ni >> 12, ex >> 12, ep >> 12
-            hi = (a * a + b * b) * 64 > 23 * ce * cp
+            hi = coherent(nr, ni, ex, ep)
             if trace is not None:
                 trace.setdefault("coh", {})[t] = (nr, ni, ex, ep)
         if trace is not None:
@@ -162,15 +161,12 @@ def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False, trace=N
                     out[-1]["train"] = True
             phi = (phi + cordic(nr, ni)[0]) & 0xFFFF
             rr, ri = rot(xr, xi, -(phi >> 6))
-            Zr, Zi = sat(Zr + rr), sat(Zi + ri)
+            Zr, Zi = sat(Zr + rr, 18), sat(Zi + ri, 18)
             run += 1
         else:
             if run >= RUN_MIN:
                 H = walk(Zr, Zi)
-                sh = max(0, int(np.abs(np.concatenate([H[0], H[1]])).max()).bit_length() - 15)
-                hr, hi_ = H[0] >> sh, H[1] >> sh
-                m = hr * hr + hi_ * hi_
-                invr, invi = times_recip(hr, m), times_recip(-hi_, m)
+                invr, invi, inve = inverse(*H)
                 if o0 >= 0:
                     o0 = (o0 - 8 * (t - o0_b)) % 32
                     o0_b = t
@@ -180,7 +176,7 @@ def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False, trace=N
             if H is not None:
                 j = t - frame_b
                 tracking = o0 >= 0            # the RTL knows the boosts' verdict only after the pass
-                er, ei = equalise(xr, xi, invr, invi)
+                er, ei = equalise(xr, xi, invr, invi, inve)
                 if o0 < 0 and 0 <= j < nd:
                     score += boost(er, ei, j)
                     if j == nd - 1:
@@ -214,10 +210,29 @@ def walk(Zr, Zi):
     return Hr, Hi
 
 
-def equalise(xr, xi, invr, invi):
+def coherent(nr, ni, ex, ep):
+    """|sum X conj P|^2 > 0.36 |X|^2 |P|^2, after >> 12 and a common shift that brings all four under 2^17."""
+    a, b, ce, cp = nr >> 12, ni >> 12, ex >> 12, ep >> 12
+    s = max(0, max(abs(a), abs(b), ce, cp).bit_length() - 17)
+    a, b, ce, cp = a >> s, b >> s, ce >> s, cp >> s
+    return (a * a + b * b) * 64 > 23 * ce * cp
+
+
+def inverse(Hr, Hi):
+    """1/H per bin as a mantissa and an exponent: H shifted so its larger part has 15 bits, then the table
+    reciprocal; 1/H = (invr + j invi) 2^(e - 28)."""
+    big = np.maximum(np.maximum(np.abs(Hr), np.abs(Hi)), 1)
+    e = bitlen(big) - 15
+    hr = np.where(e >= 0, Hr >> np.maximum(e, 0), Hr << np.maximum(-e, 0))
+    hi = np.where(e >= 0, Hi >> np.maximum(e, 0), Hi << np.maximum(-e, 0))
+    m = hr * hr + hi * hi
+    return times_recip(hr, m), times_recip(-hi, m), e
+
+
+def equalise(xr, xi, invr, invi, inve):
     """X / H, then the pilots' phase (line plus interpolated residual) and gain (interpolated) divided out; Q11."""
-    e1r = (xr * invr - xi * invi) >> 15
-    e1i = (xr * invi + xi * invr) >> 15
+    e1r = sat((xr * invr - xi * invi) >> (15 + inve), 16)
+    e1i = sat((xr * invi + xi * invr) >> (15 + inve), 16)
     idx = CONT + 512
     pr, pi = e1r[idx] * CONT_VALUE, e1i[idx] * CONT_VALUE
     cv = [cordic(a, b) for a, b in zip(pr, pi)]
@@ -233,8 +248,8 @@ def equalise(xr, xi, invr, invi):
     a_k = np.maximum(interp(B, x, amp), 1)
     # turn by -theta, scale by 2^11 x gain / a_k: the pilots come to 2048
     rr, ri = rot(e1r, e1i, -(theta >> 6))
-    g = times_recip(np.full(N, CORDIC_GAIN_Q11, np.int64), a_k) >> 17
-    return sat((rr * g) >> 11), sat((ri * g) >> 11)
+    g = np.minimum(times_recip(np.full(N, CORDIC_GAIN_Q11, np.int64), a_k) >> 17, (1 << 17) - 1)
+    return sat((rr * g) >> 11, 17), sat((ri * g) >> 11, 17)
 
 
 def interp(k, xp, fp):
@@ -268,8 +283,8 @@ BOOST_K = [round((1 << 16) / int(m.sum())) for m in BOOST_SEL]
 
 def track(er, ei, wr, wi, off):
     """Per-bin normalised LMS on 16-QAM decisions, taps Q14, mu 2^-MU_SHIFT; updates the taps in place."""
-    zr = sat((er * wr - ei * wi) >> 14)
-    zi = sat((er * wi + ei * wr) >> 14)
+    zr = sat((er * wr - ei * wi) >> 14, 16)
+    zi = sat((er * wi + ei * wr) >> 14, 16)
     upd = ACTIVE & ~IS_CONT & ((B % 32) != off)
     dr, di = level(zr), level(zi)
     xr_, xi_ = dr - zr, di - zi
@@ -277,10 +292,16 @@ def track(er, ei, wr, wi, off):
     # w += mu e conj(E) / |E|^2, in Q14
     nr = xr_ * er + xi_ * ei
     ni = xi_ * er - xr_ * ei
-    gr = times_recip(nr, m) >> (28 - 14 + MU_SHIFT)
-    gi = times_recip(ni, m) >> (28 - 14 + MU_SHIFT)
-    wr[:] = np.where(upd, sat(wr + gr), wr)
-    wi[:] = np.where(upd, sat(wi + gi), wi)
+    # nr, ni brought under 2^17 first, so the table product fits one multiplier: g = nr 2^14 / (16 m)
+    s1 = np.maximum(bitlen(np.maximum(np.maximum(np.abs(nr), np.abs(ni)), 1)) - 17, 0)
+    bl = bitlen(np.maximum(m, 1))
+    mm = np.where(bl >= 9, np.maximum(m, 1) >> np.maximum(bl - 9, 0), np.maximum(m, 1) << np.maximum(9 - bl, 0))
+    sh = bl - 20 + (28 - 14 + MU_SHIFT) - s1
+    pr, pi = (nr >> s1) * RECIP[mm], (ni >> s1) * RECIP[mm]
+    gr = np.where(sh >= 0, pr >> np.maximum(sh, 0), pr << np.maximum(-sh, 0))
+    gi = np.where(sh >= 0, pi >> np.maximum(sh, 0), pi << np.maximum(-sh, 0))
+    wr[:] = np.where(upd, sat(wr + gr, 18), wr)
+    wi[:] = np.where(upd, sat(wi + gi, 18), wi)
     return zr, zi
 
 

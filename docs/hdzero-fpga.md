@@ -123,8 +123,26 @@ Slots go out during the pass, and the symbol's flags (training, data, frame star
 
 The pass is busy for at most 1,163 clocks a symbol.
 
-Two changes to the model came with the RTL:
+Two changes to the model came with that RTL:
 
 - Z, E, z and the taps saturate at 24 bits. Nothing in the three captures reaches that.
 - Tracking starts on the symbol after the boosts settle the pilot offset, not on that same symbol, since the RTL knows the verdict only after its pass. This changes 0.1% of slots in later frames, through the taps.
 
+### Fitting stage B
+
+Synthesised on its own, that RTL took 108 MULT18 and 18 MULT36, against the 24 MULT18 the front end leaves, and about 17k LUT4. So the model now holds every value to a width that lets each product fit one 18x18 multiplier:
+
+- Z saturates at 18 bits, e1 at 16, E at 17, z at 16 and the taps at 18. The gain g is capped at 2^17 - 1.
+- 1/H is per bin: H shifted so its larger part has 15 bits, the reciprocal of that, and the shift. This drops the global shift, so 1/H can be built during each training symbol from that symbol's Z.
+- The coherence sums are shifted together under 2^17 before the test.
+- The LMS step's numerator is shifted under 2^17 before its table product.
+
+Slots agree with a batch decode of the same 4M samples as well as before, within 0.1 point per frame:
+
+| | Before | Narrowed |
+| --- | --- | --- |
+| 191225 | 89.1, 94.0, 80.6, 91.6% | 89.1, 94.0, 80.6, 91.6% |
+| 191206 | 85.7, 82.4, 92.7, 93.8% | 85.7, 82.4, 92.6, 93.8% |
+| 191250 | 81.9, 77.8, 79.3, 72.0% | 82.0, 77.8, 79.3, 72.0% |
+
+The RTL is being reworked to match.

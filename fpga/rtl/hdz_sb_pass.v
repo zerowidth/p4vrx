@@ -47,10 +47,10 @@ module hdz_sb_pass (
     reg signed [23:0] wr_m [0:1023], wi_m [0:1023];
     reg [23:0] lut [0:1023];
     reg [3:0] scr [0:823];
-    integer k;
+    integer k0, k1, k2, k3, kd, kb, kt;
     initial begin
-        for (k = 0; k < 1024; k = k + 1) begin
-            zr_m[k] = 0; zi_m[k] = 0; ir_m[k] = 0; ii_m[k] = 0; wr_m[k] = 24'sd16384; wi_m[k] = 0;
+        for (k0 = 0; k0 < 1024; k0 = k0 + 1) begin
+            zr_m[k0] = 0; zi_m[k0] = 0; ir_m[k0] = 0; ii_m[k0] = 0; wr_m[k0] = 24'sd16384; wi_m[k0] = 0;
         end
         $readmemh("fpga/rtl/hdz_nco.hex", lut);
         $readmemh("fpga/rtl/hdz_sb_scr.hex", scr);
@@ -67,7 +67,7 @@ module hdz_sb_pass (
     reg o0_ok = 0;
     reg [4:0] o0 = 0;
     reg signed [47:0] score [0:3];
-    initial for (k = 0; k < 4; k = k + 1) score[k] = 0;
+    initial for (k1 = 0; k1 < 4; k1 = k1 + 1) score[k1] = 0;
     // this symbol
     reg hi = 0, new_h = 0, tracking = 0, boost_on = 0, clear_z = 0;
     reg [4:0] off = 0;
@@ -137,7 +137,7 @@ module hdz_sb_pass (
     reg [TW-1:0] tag [0:DL-1];
     reg [9:0] lidx [0:1];
     reg signed [29:0] ak_d [0:DL-1];
-    initial for (k = 0; k < DL; k = k + 1) begin tag[k] = 0; ak_d[k] = 0; end
+    initial for (k2 = 0; k2 < DL; k2 = k2 + 1) begin tag[k2] = 0; ak_d[k2] = 0; end
     `define T_MODE(x) x[28:27]
     `define T_ACT(x) x[26]
     `define T_PILOT(x) x[25]
@@ -175,12 +175,12 @@ module hdz_sb_pass (
         z_r[2] <= zq_r; z_i[2] <= zq_i;
         inv_r[2] <= iq_r; inv_i[2] <= iq_i;
         lut_d[2] <= lutq;
-        for (k = 3; k < DL; k = k + 1) begin
-            x_r[k] <= x_r[k - 1]; x_i[k] <= x_i[k - 1];
-            w_r[k] <= w_r[k - 1]; w_i[k] <= w_i[k - 1];
-            z_r[k] <= z_r[k - 1]; z_i[k] <= z_i[k - 1];
-            inv_r[k] <= inv_r[k - 1]; inv_i[k] <= inv_i[k - 1];
-            lut_d[k] <= lut_d[k - 1];
+        for (kd = 3; kd < DL; kd = kd + 1) begin
+            x_r[kd] <= x_r[kd - 1]; x_i[kd] <= x_i[kd - 1];
+            w_r[kd] <= w_r[kd - 1]; w_i[kd] <= w_i[kd - 1];
+            z_r[kd] <= z_r[kd - 1]; z_i[kd] <= z_i[kd - 1];
+            inv_r[kd] <= inv_r[kd - 1]; inv_i[kd] <= inv_i[kd - 1];
+            lut_d[kd] <= lut_d[kd - 1];
         end
     end
 
@@ -265,10 +265,10 @@ module hdz_sb_pass (
 
     // boosts, from stage 8's E
     reg signed [47:0] bsum [0:3];
-    initial for (k = 0; k < 4; k = k + 1) bsum[k] = 0;
+    initial for (k3 = 0; k3 < 4; k3 = k3 + 1) bsum[k3] = 0;
     wire [24:0] emag = (er8 < 0 ? -{er8[23], er8} : {1'b0, er8}) + (ei8 < 0 ? -{ei8[23], ei8} : {1'b0, ei8});
     always @(posedge clk) begin
-        if (st == S_FIT && fit_step == 0) for (k = 0; k < 4; k = k + 1) bsum[k] <= 0;
+        if (st == S_FIT && fit_step == 0) for (kb = 0; kb < 4; kb = kb + 1) bsum[kb] <= 0;
         else if (`T_MODE(tag[8]) == M_MAIN && `T_BSEL(tag[8])) bsum[`T_BCLS(tag[8])] <= bsum[`T_BCLS(tag[8])] + emag;
     end
 
@@ -320,9 +320,9 @@ module hdz_sb_pass (
     always @(posedge clk) begin
         sym_v <= 0;
         c_start <= 0;
-        for (k = DL - 1; k > 0; k = k - 1) begin
-            tag[k] <= tag[k - 1];
-            ak_d[k] <= ak_d[k - 1];
+        for (kt = DL - 1; kt > 0; kt = kt - 1) begin
+            tag[kt] <= tag[kt - 1];
+            ak_d[kt] <= ak_d[kt - 1];
         end
         tag[0] <= 0;
         lidx[1] <= lidx[0];
@@ -422,18 +422,18 @@ module hdz_sb_pass (
                 end
             end
             S_COR: begin
-                for (k = 0; k < 4; k = k + 1) begin
-                    c_x[k] <= pe_r[4 * c_round + k];
-                    c_y[k] <= pe_i[4 * c_round + k];
+                for (kt = 0; kt < 4; kt = kt + 1) begin
+                    c_x[kt] <= pe_r[4 * c_round + kt];
+                    c_y[kt] <= pe_i[4 * c_round + kt];
                 end
                 c_start <= 4'hf;
                 c_seen <= 0;
                 st <= S_CORW;
             end
             S_CORW: begin
-                for (k = 0; k < 4; k = k + 1) if (c_done[k]) begin
-                    p_ang[4 * c_round + k] <= c_ang[k];
-                    p_amp[4 * c_round + k] <= {16'd0, c_mag[k]};
+                for (kt = 0; kt < 4; kt = kt + 1) if (c_done[kt]) begin
+                    p_ang[4 * c_round + kt] <= c_ang[kt];
+                    p_amp[4 * c_round + kt] <= {16'd0, c_mag[kt]};
                 end
                 if ((c_seen | c_done) == 4'hf) begin
                     if (c_round == 5) begin st <= S_FIT; fit_step <= 0; fq <= 0; end
@@ -486,23 +486,23 @@ module hdz_sb_pass (
             endcase
             S_POST: case (fit_step)
                 5: begin
-                    for (k = 0; k < 4; k = k + 1) cm[k] <= (bsum[k] * $signed({1'b0, boost_k(k)})) >>> 16;
+                    for (kt = 0; kt < 4; kt = kt + 1) cm[kt] <= (bsum[kt] * $signed({1'b0, boost_k(kt)})) >>> 16;
                     fit_step <= 6;
                 end
                 6: begin
-                    for (k = 0; k < 4; k = k + 1)
-                        bval[k] <= cm[k] - ((((cm[0] + cm[1] + cm[2] + cm[3]) - cm[k]) * 21845) >>> 16);
+                    for (kt = 0; kt < 4; kt = kt + 1)
+                        bval[kt] <= cm[kt] - ((((cm[0] + cm[1] + cm[2] + cm[3]) - cm[kt]) * 21845) >>> 16);
                     fit_step <= 7;
                 end
                 7: begin
-                    if (boost_on) for (k = 0; k < 4; k = k + 1) score[k] <= score[k] + bval[(k - j) & 3];
+                    if (boost_on) for (kt = 0; kt < 4; kt = kt + 1) score[kt] <= score[kt] + bval[(kt - j) & 3];
                     fit_step <= 0;
                     st <= S_EMIT;
                     if (boost_on && j == ND - 1) begin
                         // argmax of the updated scores, first on ties
                         best = 0;
-                        for (k = 1; k < 4; k = k + 1)
-                            if (score[k] + bval[(k - j) & 3] > score[best] + bval[(best - j) & 3]) best = k;
+                        for (kt = 1; kt < 4; kt = kt + 1)
+                            if (score[kt] + bval[(kt - j) & 3] > score[best] + bval[(best - j) & 3]) best = kt;
                         o0 <= 5'd4 + {best, 3'd0};
                         o0_ok <= 1;
                         o0_b <= frame_b;
