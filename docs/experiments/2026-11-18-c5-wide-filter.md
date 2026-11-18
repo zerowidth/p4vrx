@@ -60,7 +60,7 @@ Paired 1.4M-sample grabs on R4 (weak, gain 74-77), alternating narrow and wide, 
 
 ## Verdict
 
-Adopted for HDZero grabs only: `iq grab N wide`, `hdz decode wide=1`, and `tools/hdzwatch.py --filter ab` (the default), which alternates narrow and wide grabs so each detection at the event gives both. Analog keeps 802.11p on. Whether the wide filter recovers HDZero's concealed records needs an HDZero transmitter; the expectation from the table is most of the 15-20 dB at the outer bins back.
+Adopted for HDZero grabs only: `iq grab N wide`, `hdz decode wide=1`, and `tools/hdzwatch.py --filter ab` (the default), which alternates narrow and wide grabs so each detection at the event gives both. Analog keeps 802.11p on. Whether the wide filter recovers HDZero's concealed records needs an HDZero transmitter; the expectation from the table is most of the 15-20 dB at the outer bins back. At the event it did the opposite: no wide grab of a live pilot decoded, and narrow is the watcher's default again ([the event captures](2026-11-18-event-captures.md)).
 
 ## Next
 

@@ -48,7 +48,7 @@ Fallback if raw grabs misbehave: the C5-clock path made the Nov 4 captures, but 
 3. When the P4 sees HDZero it prints `event hdzero=1 score=… ch=…`. The watcher then grabs 4M samples (100 ms, about 6 frames) every 15 s, up to 4 per detection. Each grab pauses the analog decoder through its dump (about 35 s for 4M samples; `iq grab ... hold`, then `iq resume`), and the watcher checks the dump against the grab's CRC (`CRC ok` in its line, `crc_ok` in the `.json`).
 4. Files land in `captures/hdz/` as `iq-CH-TIME.bin` and `.json`, in hdzero-captures' format. With `--decode`, each is decoded straight away into `iq-CH-TIME-frames/`.
 
-The watcher alternates the C5's receive filter (`--filter ab`): narrow is analog's 802.11p setting, about ±6 MHz; wide turns it off for the grab only, about twice the width, which should recover HDZero's outer bins ([the filter test](experiments/2026-11-18-c5-wide-filter.md)). Each capture's `.json` and `hdzdecode.py`'s line name the filter. `--filter narrow` or `wide` fixes it.
+The watcher grabs with the C5's narrow filter, analog's 802.11p setting, about ±6 MHz. At the event every narrow grab of a live pilot decoded and no wide one did ([the event captures](experiments/2026-11-18-event-captures.md)). `--filter wide` turns the filter off for the grab, and `--filter ab` alternates the two. Each capture's `.json` and `hdzdecode.py`'s line name the filter.
 
 Without detection (a weak signal, or to grab regardless): `--now` takes one capture and exits. `--samples 8000000` takes 200 ms. To test the chain without a transmitter, `--fake 40` makes the P4 report HDZero for 40 s.
 

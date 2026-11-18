@@ -7,7 +7,7 @@ into captures/hdz/, in hdzero-captures' format (PREFIX.bin + PREFIX.json), so it
 --now grabs once straight away and exits, detected or not. --fake SECONDS tests the plumbing without a transmitter: the
 P4 reports HDZero (`hdz fake 1`) for that long, then follows its detector again, and the watcher stops after. --decode runs tools/hdzdecode.py --both (hdzrx and the C port) on each new
 capture in the background. --filter picks the C5's receive filter: narrow (802.11p, analog's), wide (twice the width, for
-HDZero's band edges, during the grab only), or ab (the default) to alternate. Stop with Ctrl-C."""
+HDZero's band edges, during the grab only), or ab to alternate; narrow is the default, the only one that decoded live HDZero at the event. Stop with Ctrl-C."""
 import argparse
 import base64
 import json
@@ -112,7 +112,7 @@ def main():
     ap.add_argument("--decode", action="store_true")
     ap.add_argument("--out", default="captures/hdz")
     ap.add_argument("--fake", type=float, default=0)
-    ap.add_argument("--filter", choices=["ab", "narrow", "wide"], default="ab",
+    ap.add_argument("--filter", choices=["ab", "narrow", "wide"], default="narrow",
                     help="the C5's receive filter for each grab; ab alternates, so each detection gives both")
     a = ap.parse_args()
     out_dir = pathlib.Path(a.out)
