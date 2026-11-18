@@ -136,6 +136,7 @@ Synthesised on its own, that RTL took 108 MULT18 and 18 MULT36, against the 24 M
 - 1/H is per bin: H shifted so its larger part has 15 bits, the reciprocal of that, and the shift. This drops the global shift, so 1/H can be built during each training symbol from that symbol's Z.
 - The coherence sums are shifted together under 2^17 before the test.
 - The LMS step's numerator is shifted under 2^17 before its table product.
+- The pilot phases, unwrapped, are interpolated between the pilots directly. hdzrx fits a line and interpolates the residual, which is the same but for rounding, and the line fit's wide products are gone.
 
 Slots agree with a batch decode of the same 4M samples as well as before, within 0.1 point per frame:
 

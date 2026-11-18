@@ -1,5 +1,4 @@
 // Written by models/hdz_stageb.py tables(): stage B's constants.
-localparam signed [63:0] SLOPE_K = 39402, MEAN_K = 2731;
 localparam signed [15:0] GAIN_Q11 = 3373;
 localparam signed [24:0] LV_A = 916, LV_2A = 1832, LV_T = 1374;
 function signed [11:0] cont_pos(input [4:0] q);
@@ -31,35 +30,7 @@ function signed [11:0] cont_pos(input [4:0] q);
         default: cont_pos = 0;
     endcase
 endfunction
-function signed [8:0] gap(input [4:0] q);
-    case (q)
-        0: gap = 44;
-        1: gap = 40;
-        2: gap = 48;
-        3: gap = 32;
-        4: gap = 40;
-        5: gap = 16;
-        6: gap = 24;
-        7: gap = 32;
-        8: gap = 32;
-        9: gap = 40;
-        10: gap = 40;
-        11: gap = 112;
-        12: gap = 48;
-        13: gap = 24;
-        14: gap = 32;
-        15: gap = 24;
-        16: gap = 32;
-        17: gap = 48;
-        18: gap = 16;
-        19: gap = 32;
-        20: gap = 52;
-        21: gap = 40;
-        22: gap = 40;
-        default: gap = 0;
-    endcase
-endfunction
-function signed [16:0] gap_k(input [4:0] q);
+function signed [17:0] gap_k(input [4:0] q);
     case (q)
         0: gap_k = 1489;
         1: gap_k = 1638;
@@ -85,6 +56,34 @@ function signed [16:0] gap_k(input [4:0] q);
         21: gap_k = 1638;
         22: gap_k = 1638;
         default: gap_k = 0;
+    endcase
+endfunction
+function signed [17:0] gap_gk(input [4:0] q);
+    case (q)
+        0: gap_gk = 65516;
+        1: gap_gk = 65520;
+        2: gap_gk = 65520;
+        3: gap_gk = 65536;
+        4: gap_gk = 65520;
+        5: gap_gk = 65536;
+        6: gap_gk = 65544;
+        7: gap_gk = 65536;
+        8: gap_gk = 65536;
+        9: gap_gk = 65520;
+        10: gap_gk = 65520;
+        11: gap_gk = 65520;
+        12: gap_gk = 65520;
+        13: gap_gk = 65544;
+        14: gap_gk = 65536;
+        15: gap_gk = 65544;
+        16: gap_gk = 65536;
+        17: gap_gk = 65520;
+        18: gap_gk = 65536;
+        19: gap_gk = 65536;
+        20: gap_gk = 65520;
+        21: gap_gk = 65520;
+        22: gap_gk = 65520;
+        default: gap_gk = 0;
     endcase
 endfunction
 function cont_neg(input [4:0] q);

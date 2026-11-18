@@ -105,10 +105,6 @@ def cordic(x, y):
     return z & 0xFFFF, x << sh
 
 
-# pilot positions: they sum to 0 and their squares to 1,744,064, so the line fit is two constant multiplies
-SUM_X2 = int(np.sum(CONT * CONT))
-SLOPE_K = round((1 << 36) / SUM_X2)          # slope in 2^-32 turns a bin = (sum x ph) * SLOPE_K >> 20
-MEAN_K = round((1 << 16) / len(CONT))         # mean = sum * MEAN_K >> 16
 GAP_K = {g: round((1 << 16) / g) for g in np.unique(np.diff(CONT)).tolist()}
 CORDIC_GAIN_Q11 = round(2048 * 1.646760258)   # 2^11 times the CORDIC's gain: the pilots come out at 2048
 
@@ -240,12 +236,10 @@ def equalise(xr, xi, invr, invi, inve):
     amp = np.array([c[1] for c in cv], np.int64)                   # |r| times the CORDIC gain
     ph = np.where(ph >= 32768, ph - 65536, ph)
     ph = np.concatenate([[ph[0]], ph[0] + np.cumsum(((np.diff(ph) + 32768) % 65536) - 32768)])   # unwrap
-    x = CONT
-    slope = (int(np.sum(x * ph)) * SLOPE_K) >> 20                   # 2^-32 turns a bin
-    inter = (int(np.sum(ph)) * MEAN_K) >> 16                        # the pilots' x sum to 0
-    res = ph - (inter + ((slope * x) >> 16))
-    theta = inter + ((slope * B) >> 16) + interp(B, x, res)
-    a_k = np.maximum(interp(B, x, amp), 1)
+    # hdzrx's line through the pilot phases plus the residual interpolated between them is, but for rounding,
+    # the phases interpolated
+    theta = interp(B, CONT, ph)
+    a_k = np.maximum(interp(B, CONT, amp), 1)
     # turn by -theta, scale by 2^11 x gain / a_k: the pilots come to 2048
     rr, ri = rot(e1r, e1i, -(theta >> 6))
     g = np.minimum(times_recip(np.full(N, CORDIC_GAIN_Q11, np.int64), a_k) >> 17, (1 << 17) - 1)
@@ -354,10 +348,10 @@ def tables(out_dir):
     gaps = np.diff(CONT)
     with open(os.path.join(out_dir, "hdz_sb.vh"), "w") as f:
         f.write("// Written by models/hdz_stageb.py tables(): stage B's constants.\n")
-        f.write(f"localparam signed [63:0] SLOPE_K = {SLOPE_K}, MEAN_K = {MEAN_K};\n")
         f.write(f"localparam signed [15:0] GAIN_Q11 = {CORDIC_GAIN_Q11};\n")
         f.write(f"localparam signed [24:0] LV_A = {A}, LV_2A = {2 * A}, LV_T = {3 * A // 2};\n")
-        for name, vals, w in (("cont_pos", CONT, 11), ("gap", gaps, 8), ("gap_k", [GAP_K[int(g)] for g in gaps], 16)):
+        for name, vals, w in (("cont_pos", CONT, 11), ("gap_k", [GAP_K[int(g)] for g in gaps], 17),
+                              ("gap_gk", [GAP_K[int(g)] * int(g) for g in gaps], 17)):
             f.write(f"function signed [{w}:0] {name}(input [4:0] q);\n    case (q)\n")
             f.write("".join(f"        {k}: {name} = {int(v)};\n" for k, v in enumerate(vals)))
             f.write(f"        default: {name} = 0;\n    endcase\nendfunction\n")
