@@ -275,12 +275,26 @@ module hdz_sb_pass (
         end
     end
 
-    wire signed [15:0] e1_r = sat16(s3_rr >>> (15 + s3_e)), e1_i = sat16(s3_ri >>> (15 + s3_e));
+    // the beat's stages hold still over both clocks, so each re/im pair shares one shifter: re on the first clock,
+    // held, im on the second, both taken as the beat ends
+    wire signed [30:0] e1_in = ph ? s3_ri : s3_rr;
+    wire signed [15:0] e1_x = sat16(e1_in >>> (15 + s3_e));
+    reg signed [15:0] e1_rh = 0;
+    always @(posedge clk) if (!ph) e1_rh <= e1_x;
+    wire signed [15:0] e1_r = e1_rh, e1_i = e1_x;
     wire signed [7:0] u_sh = mode == M_PRE ? 8'sd14 : mode == M_ACC ? 8'sd20 : 8'sd16;
     // u's shift: right by u_n when not negative, left by u_l when it is
     wire signed [7:0] u_shift = $signed({2'b0, s9_bl}) - u_sh;
     wire [4:0] u_n = u_shift > 26 ? 5'd26 : u_shift[4:0];
     wire [7:0] u_l = -u_shift;
+    wire signed [26:0] u_in = ph ? s9_pi : s9_pr;
+    wire signed [26:0] u_rx = u_in >>> u_n;
+    wire signed [16:0] u_lx = u_in[16:0] << u_l[4:0];
+    wire u_ox = u_shift < -16 || {2'b0, bitlen({9'd0, u_in[26] ? ~u_in : u_in})} + u_l > 16;
+    reg signed [26:0] u_rh = 0;
+    reg signed [16:0] u_lh = 0;
+    reg u_oh = 0;
+    always @(posedge clk) if (!ph) begin u_rh <= u_rx; u_lh <= u_lx; u_oh <= u_ox; end
     // |E|^2 (PRE: |q|^2) and its table index (S7)
     wire [34:0] e_m = s7_m1 + s7_m2;
     wire [5:0] em_bl = bitlen(e_m == 0 ? 36'd1 : {1'b0, e_m});
@@ -294,8 +308,11 @@ module hdz_sb_pass (
     wire [5:0] h_bl = bitlen(h_big == 0 ? 36'd1 : {18'd0, h_big});
     reg signed [18:0] a7_hr = 0, a7_hi = 0;
     reg signed [5:0] a7_e6 = 0;
-    wire signed [33:0] h_wr = a7_e6 >= 0 ? a7_hr >>> a7_e6 : a7_hr <<< (-a7_e6);
-    wire signed [33:0] h_wi = a7_e6 >= 0 ? a7_hi >>> a7_e6 : a7_hi <<< (-a7_e6);
+    wire signed [18:0] h_in = ph ? a7_hi : a7_hr;
+    wire signed [33:0] h_x = a7_e6 >= 0 ? h_in >>> a7_e6 : h_in <<< (-a7_e6);
+    reg signed [15:0] h_rh = 0;
+    always @(posedge clk) if (!ph) h_rh <= h_x[15:0];
+    wire signed [15:0] h_wr = h_rh, h_wi = h_x[15:0];
     // decisions (MAIN S8)
     function signed [16:0] level(input signed [15:0] v);
         level = v > LV_T ? LV_2A : v < -LV_T ? -LV_2A : v >= 0 ? LV_A : -LV_A;
@@ -346,8 +363,8 @@ module hdz_sb_pass (
             s5_qi <= s4_qi;
             w_addr <= `T_ADDR(tag[4]);
             // S5: E (PRE: q); the tap
-            s6_er <= mode == M_PRE ? s5_qr : mode == M_ACC ? $signed(h_wr[15:0]) : sat17s((s5_k1 - s5_k3) >>> 11);
-            s6_ei <= mode == M_PRE ? s5_qi : mode == M_ACC ? $signed(h_wi[15:0]) : sat17s((s5_k1 + s5_k2) >>> 11);
+            s6_er <= mode == M_PRE ? s5_qr : mode == M_ACC ? h_wr : sat17s((s5_k1 - s5_k3) >>> 11);
+            s6_ei <= mode == M_PRE ? s5_qi : mode == M_ACC ? h_wi : sat17s((s5_k1 + s5_k2) >>> 11);
             s6_wr <= wq_r;
             s6_wi <= wq_i;
             // S6: z's products, |E|^2's
@@ -391,12 +408,12 @@ module hdz_sb_pass (
             // S9, S10: u = 2^24 conj(E) / |E|^2 (PRE: the pilot's inverse, 2^22 / q; ACC: 1/H, 2^28 / H at 15 bits),
             // shifted, then saturated to 17 bits
             s10_sh <= u_shift;
-            s10_rr <= s9_pr >>> u_n;
-            s10_ri <= s9_pi >>> u_n;
-            s10_lr <= s9_pr[16:0] << u_l[4:0];
-            s10_li <= s9_pi[16:0] << u_l[4:0];
-            s10_or <= u_shift < -16 || {2'b0, bitlen({9'd0, s9_pr[26] ? ~s9_pr : s9_pr})} + u_l > 16;
-            s10_oi <= u_shift < -16 || {2'b0, bitlen({9'd0, s9_pi[26] ? ~s9_pi : s9_pi})} + u_l > 16;
+            s10_rr <= u_rh;
+            s10_ri <= u_rx;
+            s10_lr <= u_lh;
+            s10_li <= u_lx;
+            s10_or <= u_oh;
+            s10_oi <= u_ox;
             s10_zr <= s9_pr == 0;
             s10_zi <= s9_pi == 0;
             s10_sr <= s9_pr[26];
