@@ -17,7 +17,8 @@ module hdz_front_tb;
     wire signed [11:0] sb_re, sb_im;
     hdz_front dut (.clk(clk), .in_v(in_v), .in_i(in_i), .in_q(in_q), .out_i(o_i), .out_q(o_q), .peak_bin(peak),
                    .theta(theta), .agc(agc), .symbols(symbols), .sb_v(sb_v), .sb_pos(sb_pos), .sb_re(sb_re),
-                   .sb_im(sb_im), .sb_off(sb_off), .sb_resync(sb_resync));
+                   .sb_im(sb_im), .sb_off(sb_off), .sb_resync(sb_resync), .cr_req(1'b0), .cr_x(16'sd0), .cr_y(16'sd0),
+                   .cr_ack(), .cr_ang());
     integer fin, fout, fsb, n, w, count;
     initial begin
         fin = $fopen("hdz_front_in.txt", "r");

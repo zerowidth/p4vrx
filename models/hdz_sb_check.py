@@ -16,7 +16,7 @@ import hdz_front as F  # noqa: E402
 import hdz_stageb as S  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RTL = ["hdz_sb_in.v", "hdz_sb_pass.v", "hdz_cordic.v", "beat_delay.v"]
+RTL = ["hdz_sb_in.v", "hdz_sb_pass.v", "hdz_cordic_svc.v", "beat_delay.v", "mul18.v"]
 TOP_RTL = RTL + ["hdz_sb.v", "async_fifo.v"]
 
 

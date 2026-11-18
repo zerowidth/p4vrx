@@ -45,13 +45,11 @@ module hdz_sb_in (
     wire signed [11:0] n_s = n[9] ? $signed({2'b11, n}) : $signed({2'b00, n});
     wire signed [11:0] bin = n_s - kshift;
     wire signed [11:0] idx12 = bin + 12'sd512;
-    // n off mod 1024, the turn's only bits, as shifted adds rather than a multiplier: pairs of terms at c, their
-    // sum and the table read at c+1
-    function [9:0] pair(input [1:0] nb, input [9:0] o, input [3:0] sh);
-        pair = (nb[0] ? o << sh : 10'd0) + (nb[1] ? o << (sh + 1) : 10'd0);
-    endfunction
-    reg [9:0] np0 = 0, np1 = 0, np2 = 0, np3 = 0, np4 = 0;
-    wire [9:0] noff = np0 + np1 + np2 + np3 + np4;
+    // n off mod 1024 registered at c, the table read at c+1
+    reg [9:0] np0 = 0;
+    wire [35:0] noff36;
+    mul18 m_noff (.a({8'd0, n}), .b({8'd0, in_off[9:0]}), .p(noff36));
+    wire [9:0] noff = np0;
     wire [9:0] t_idx = -noff;
     reg [23:0] lut_a = 0;
     reg [6:0] v = 0;                  // v[k]: the bin that arrived k + 1 clocks ago
@@ -65,11 +63,7 @@ module hdz_sb_in (
     always @(posedge clk) begin
         v <= {v[5:0], in_v};
         if (in_v) begin
-            np0 <= pair(n[1:0], in_off[9:0], 0);
-            np1 <= pair(n[3:2], in_off[9:0], 2);
-            np2 <= pair(n[5:4], in_off[9:0], 4);
-            np3 <= pair(n[7:6], in_off[9:0], 6);
-            np4 <= pair(n[9:8], in_off[9:0], 8);
+            np0 <= noff36[9:0];
             s0_i <= idx12[9:0];
             s0_re <= in_re;
             s0_im <= in_im;

@@ -25,10 +25,17 @@ module hdz_sb_tb;
     wire [3:0] slot;
     wire [31:0] sym_t;
     wire [4:0] sym_off;
+    wire cr_req, cr_ack;
+    wire signed [15:0] cr_x, cr_y;
+    wire [15:0] cr_ang;
     hdz_sb_pass sbp (.clk(clk), .sb_done(done), .sb_bank(done_bank), .sb_coherent(done_coh), .num_re(nre),
                      .num_im(nim), .ex(ex), .ep(ep), .rd_bank(rd_bank), .rd_addr(rd_addr), .rd_re(rd_re), .rd_im(rd_im),
                      .lut_addr(lut_addr), .lut_q(lut_q), .slot_v(slot_v), .slot(slot), .sym_v(sym_v), .sym_t(sym_t), .sym_hi(sym_hi), .sym_data(sym_data),
-                     .sym_frame(sym_frame), .sym_special(sym_special), .sym_off(sym_off), .busy(busy));
+                     .sym_frame(sym_frame), .sym_special(sym_special), .sym_off(sym_off), .busy(busy),
+                     .cr_req(cr_req), .cr_x(cr_x), .cr_y(cr_y), .cr_ack(cr_ack), .cr_ang(cr_ang));
+    // the CORDIC the front end lends
+    hdz_cordic_svc svc (.clk(clk), .l_start(1'b0), .l_x(40'sd0), .l_y(40'sd0), .l_done(), .l_ang(), .r_req(cr_req),
+                        .r_x(cr_x), .r_y(cr_y), .r_ack(cr_ack), .r_ang(cr_ang));
     integer fin, fout, n, a, b, o, r, nsym, s, k, kw, ph, clocks, nslot, overruns, maxbusy, busyc;
     reg [3:0] slots [0:1023];
     always @(posedge clk) begin

@@ -21,7 +21,13 @@ module hdz_front #(
     output reg  signed [11:0] sb_re = 0,
     output reg  signed [11:0] sb_im = 0,
     output reg  [9:0]  sb_off = 0,
-    output reg         sb_resync = 0
+    output reg         sb_resync = 0,
+    // stage B's use of the CORDIC (hdz_cordic_svc.v)
+    input  wire        cr_req,
+    input  wire signed [15:0] cr_x,
+    input  wire signed [15:0] cr_y,
+    output wire        cr_ack,
+    output wire [15:0] cr_ang
 );
     localparam SYM = 1056, N = 1024, BLOCK = 64, FIRST = 1055, DELAY = 64, NEAR = 16, START = 24;
     // used before the blocks that make them
@@ -214,56 +220,19 @@ module hdz_front #(
         if (ph_take) ph_pend <= 0;
     end
 
-    // ---- CORDIC on the summed correlation: its angle in 2^-16 turns, the sum first shifted under 2^15
-    localparam [16 * 14 - 1:0] ATAN = {16'd1, 16'd3, 16'd5, 16'd10, 16'd20, 16'd41, 16'd81, 16'd163, 16'd326,
-                                      16'd651, 16'd1297, 16'd2555, 16'd4836, 16'd8192};
-    reg [1:0] cst = 0;
-    reg [3:0] cit = 0;
-    reg signed [39:0] cnx = 0, cny = 0;
-    reg signed [17:0] cx = 0, cy = 0;
-    reg [15:0] cz = 0;
+    // ---- CORDIC on the summed correlation: its angle in 2^-16 turns; stage B shares the unit
     reg st_pend = 0;
     reg [31:0] st_new = 0;
-    // |v| >= 2^15: v's bits from 15 up don't all match, or v is -2^15
-    function big15(input signed [39:0] v);
-        big15 = !(&v[39:15] || ~|v[39:15]) || (&v[39:15] && v[14:0] == 0);
-    endfunction
+    wire c_done;
+    wire [15:0] c_ang;
+    hdz_cordic_svc cordic (.clk(clk), .l_start(st_go), .l_x(cfo_i), .l_y(cfo_q), .l_done(c_done), .l_ang(c_ang),
+                           .r_req(cr_req), .r_x(cr_x), .r_y(cr_y), .r_ack(cr_ack), .r_ang(cr_ang));
     always @(posedge clk) begin
-        case (cst)
-            0: if (st_go) begin
-                cnx <= cfo_i;
-                cny <= cfo_q;
-                cst <= 1;
-            end
-            1: if (big15(cnx) || big15(cny)) begin
-                cnx <= cnx >>> 1;
-                cny <= cny >>> 1;
-            end else begin
-                if (cnx < 0) begin cx <= -cnx[17:0]; cy <= -cny[17:0]; cz <= 16'h8000; end
-                else begin cx <= cnx[17:0]; cy <= cny[17:0]; cz <= 0; end
-                cit <= 0;
-                cst <= 2;
-            end
-            2: begin
-                if (cy >= 0) begin
-                    cx <= cx + (cy >>> cit);
-                    cy <= cy - (cx >>> cit);
-                    cz <= cz + ATAN[16 * cit +: 16];
-                end else begin
-                    cx <= cx - (cy >>> cit);
-                    cy <= cy + (cx >>> cit);
-                    cz <= cz - ATAN[16 * cit +: 16];
-                end
-                if (cit == 13) cst <= 3;
-                cit <= cit + 1'd1;
-            end
-            3: begin
-                theta <= cz;
-                st_new <= {{10{cz[15]}}, cz, 6'b0};
-                st_pend <= 1;
-                cst <= 0;
-            end
-        endcase
+        if (c_done) begin
+            theta <= c_ang;
+            st_new <= {{10{c_ang[15]}}, c_ang, 6'b0};
+            st_pend <= 1;
+        end
         if (st_take) st_pend <= 0;
     end
 
@@ -388,13 +357,9 @@ module hdz_front #(
     wire [11:0] k_eff = first_bin ? (started ? kcur + 1'd1 : 12'd0) : kcur;
     wire ag_take = first_bin && ag_pend && ag_at == k_eff;
     wire [7:0] agc_eff = ag_take ? ag_new : agc;
-    // g_q agc_eff by shifted adds: the multipliers are all taken
-    reg [15:0] gp;
-    integer kg;
-    always @(*) begin
-        gp = 0;
-        for (kg = 0; kg < 8; kg = kg + 1) if (agc_eff[kg]) gp = gp + ({8'd0, g_q} << kg);
-    end
+    wire [35:0] gp36;
+    mul18 m_gp (.a({10'd0, g_q}), .b({10'd0, agc_eff}), .p(gp36));
+    wire [15:0] gp = gp36[15:0];
     wire signed [34:0] pm_re = sc_re * $signed({1'b0, gp}), pm_im = sc_im * $signed({1'b0, gp});
     wire signed [21:0] ar = pm_re >>> 13, ai = pm_im >>> 13;
     wire [21:0] aar = ar[21] ? -ar : ar, aai = ai[21] ? -ai : ai;

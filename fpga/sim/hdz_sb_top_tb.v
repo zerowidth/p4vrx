@@ -13,8 +13,15 @@ module hdz_sb_top_tb;
     wire [13:0] word;
     wire overrun;
     wire [15:0] symbols;
+    wire cr_req, cr_ack;
+    wire signed [15:0] cr_x, cr_y;
+    wire [15:0] cr_ang;
     hdz_sb dut (.clk40(clk40), .in_v(in_v), .in_pos(pos), .in_re(re), .in_im(im), .in_off(off), .in_resync(resync),
-                .take(third == 2), .word(word), .clk(clk), .overrun(overrun), .symbols(symbols));
+                .take(third == 2), .word(word), .clk(clk), .overrun(overrun), .symbols(symbols), .cr_req(cr_req),
+                .cr_x(cr_x), .cr_y(cr_y), .cr_ack(cr_ack), .cr_ang(cr_ang));
+    // the CORDIC the front end lends, on clk40
+    hdz_cordic_svc svc (.clk(clk40), .l_start(1'b0), .l_x(40'sd0), .l_y(40'sd0), .l_done(), .l_ang(), .r_req(cr_req),
+                        .r_x(cr_x), .r_y(cr_y), .r_ack(cr_ack), .r_ang(cr_ang));
     integer fin, fout, n, a, b, o, r, nsym, s, k, clocks;
     always @(posedge clk40) begin
         third <= third == 2 ? 2'd0 : third + 1'd1;

@@ -32,7 +32,7 @@ def main(prefix, nsym=24):
         os.makedirs(os.path.join(d, "fpga/rtl"))
         os.symlink(os.path.join(ROOT, "fpga/rtl/hdz_nco.hex"), os.path.join(d, "fpga/rtl/hdz_nco.hex"))
         subprocess.run(["iverilog", "-g2012", "-o", os.path.join(d, "tb"), os.path.join(ROOT, "fpga/sim/hdz_sb_in_tb.v"),
-                        os.path.join(ROOT, "fpga/rtl/hdz_sb_in.v")], check=True)
+                        os.path.join(ROOT, "fpga/rtl/hdz_sb_in.v"), os.path.join(ROOT, "fpga/rtl/mul18.v")], check=True)
         subprocess.run(["vvp", "-n", "tb"], cwd=d, check=True, stdout=subprocess.DEVNULL)
         lines = open(os.path.join(d, "hdz_sb_in_out.txt")).read().split("\n")
     bad = 0

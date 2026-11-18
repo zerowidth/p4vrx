@@ -33,7 +33,13 @@ module hdz_sb_pass (
     output reg                sym_frame = 0,
     output reg                sym_special = 0,
     output reg         [4:0]  sym_off = 0,
-    output wire               busy
+    output wire               busy,
+    // the run phase's CORDIC, the front end's (hdz_cordic_svc.v), in its clock: toggle cr_req with cr_x, cr_y
+    output reg                cr_req = 0,
+    output reg  signed [15:0] cr_x = 0,
+    output reg  signed [15:0] cr_y = 0,
+    input  wire               cr_ack,
+    input  wire        [15:0] cr_ang
 );
 `include "hdz_sb.vh"
     localparam ND = 409, RUN_MIN = 10;
@@ -111,13 +117,10 @@ module hdz_sb_pass (
     reg [4:0] step = 0;
     assign busy = st != S_IDLE || pending;
 
-    // ---- the run's phase: an iterative CORDIC on the coherence sum, shifted under 2^15 first as the model does
-    reg c_start = 0;
+    // ---- the run's phase: the coherence sum shifted under 2^15 as the model does, then the front end's CORDIC
     reg signed [39:0] nx = 0, ny = 0;
-    wire c_done;
-    wire [15:0] c_ang;
-    hdz_cordic #(.W(18)) cor (.clk(clk), .start(c_start), .x_in(nx), .y_in(ny), .done(c_done), .angle(c_ang),
-                              .mag());
+    reg [1:0] ack_s = 0;
+    reg ack_seen = 0;
     reg phi_got = 0;
     reg [15:0] phi_ang = 0;
 
@@ -301,10 +304,11 @@ module hdz_sb_pass (
     reg [31:0] scr_hp = 0, scr_lp = 0;
     reg signed [16:0] n_spec = 0;     // special-like slots times 45, less others times 55
     // boosts
-    reg [23:0] bsum [0:3];
+    reg [16:0] bsum [0:3];            // saturating: the terms are never negative, so it is the model's min at the end
     integer k3;
     initial for (k3 = 0; k3 < 4; k3 = k3 + 1) bsum[k3] = 0;
     wire [17:0] emag = (s7_er < 0 ? -s7_er : s7_er) + (s7_ei < 0 ? -s7_ei : s7_ei);
+    wire [17:0] bsum_n = bsum[`T_BCLS(tag[7])] + emag;
 
     // ---- the pipeline, a stage a beat
     integer kd;
@@ -356,7 +360,7 @@ module hdz_sb_pass (
             s7_er <= s6_er;
             s7_ei <= s6_ei;
             if (st == S_FIT) for (kd = 0; kd < 4; kd = kd + 1) bsum[kd] <= 0;
-            else if (`T_MODE(tag[7]) == M_MAIN && `T_BSEL(tag[7])) bsum[`T_BCLS(tag[7])] <= bsum[`T_BCLS(tag[7])] + emag;
+            else if (`T_MODE(tag[7]) == M_MAIN && `T_BSEL(tag[7])) bsum[`T_BCLS(tag[7])] <= bsum_n[17] ? 17'h1ffff : bsum_n[16:0];
             // S7: z; the reciprocal's table index
             s8_zr <= sat16((s7_a - s7_b) >>> 14);
             s8_zi <= sat16((s7_c + s7_d) >>> 14);
@@ -487,10 +491,10 @@ module hdz_sb_pass (
     wire signed [16:0] pcur_r = pcur[33:17], pcur_i = pcur[16:0];
     always @(posedge clk) begin
         sym_v <= 0;
-        c_start <= 0;
+        ack_s <= {ack_s[0], cr_ack};
         // hdz_sb_in holds the sums until its next symbol ends, a symbol after this one
         if (sb_done) pending <= 1;
-        if (c_done) begin phi_got <= 1; phi_ang <= c_ang; end
+        if (ack_s[1] != ack_seen) begin ack_seen <= ack_s[1]; phi_got <= 1; phi_ang <= cr_ang; end
         // PRE S11: the pilot's inverse, in order; the first and last also kept for the ends
         if (ph && `T_MODE(tag[11]) == M_PRE) begin
             pcm[pw] <= {s11_ur, s11_ui};
@@ -586,7 +590,9 @@ module hdz_sb_pass (
                     nx <= nx >>> 1;
                     ny <= ny >>> 1;
                 end else begin
-                    c_start <= 1;
+                    cr_x <= nx[15:0];
+                    cr_y <= ny[15:0];
+                    cr_req <= ~cr_req;
                     phi_got <= 0;
                     step <= 1;
                 end
@@ -663,9 +669,9 @@ module hdz_sb_pass (
                 // each score takes its class this symbol, (k - j) mod 4, then the argmax, first on ties
                 step <= step + 1'd1;
                 if (step == 0 || step == 1) begin
-                    v0a <= $signed({1'b0, bsum[{step[0], 1'b0}] > 24'h1ffff ? 17'h1ffff : bsum[{step[0], 1'b0}][16:0]});
+                    v0a <= $signed({1'b0, bsum[{step[0], 1'b0}]});
                     v0b <= $signed({1'b0, boost_k({step[0], 1'b0})});
-                    v1a <= $signed({1'b0, bsum[{step[0], 1'b1}] > 24'h1ffff ? 17'h1ffff : bsum[{step[0], 1'b1}][16:0]});
+                    v1a <= $signed({1'b0, bsum[{step[0], 1'b1}]});
                     v1b <= $signed({1'b0, boost_k({step[0], 1'b1})});
                 end
                 if (step == 1 || step == 2) begin

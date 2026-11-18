@@ -17,7 +17,13 @@ module hdz_sb (
     output wire        [13:0] word,           // clk40: the word it takes
     input  wire               clk,
     output reg                overrun = 0,    // clk: a symbol came in while the last was still being worked
-    output reg         [15:0] symbols = 0     // clk: symbols worked
+    output reg         [15:0] symbols = 0,    // clk: symbols worked
+    // the run phase's CORDIC, in clk40 (hdz_cordic_svc.v in the front end)
+    output wire               cr_req,
+    output wire signed [15:0] cr_x,
+    output wire signed [15:0] cr_y,
+    input  wire               cr_ack,
+    input  wire        [15:0] cr_ang
 );
     // ---- bins into clk, one at most every two clocks
     wire in_empty;
@@ -57,7 +63,8 @@ module hdz_sb (
         .clk(clk), .sb_done(done), .sb_bank(done_bank), .sb_coherent(done_coh), .num_re(nre), .num_im(nim), .ex(ex),
         .ep(ep), .rd_bank(rd_bank), .rd_addr(rd_addr), .rd_re(rd_re), .rd_im(rd_im), .lut_addr(lut_addr),
         .lut_q(lut_q), .slot_v(slot_v), .slot(slot), .sym_v(sym_v), .sym_t(sym_t), .sym_hi(sym_hi),
-        .sym_data(sym_data), .sym_frame(sym_frame), .sym_special(sym_special), .sym_off(sym_off), .busy(busy));
+        .sym_data(sym_data), .sym_frame(sym_frame), .sym_special(sym_special), .sym_off(sym_off), .busy(busy),
+        .cr_req(cr_req), .cr_x(cr_x), .cr_y(cr_y), .cr_ack(cr_ack), .cr_ang(cr_ang));
     always @(posedge clk) begin
         if (done && busy) overrun <= 1;
         if (sym_v) symbols <= symbols + 1'd1;
