@@ -52,7 +52,7 @@ def fpga_loader(*args, seconds: 20)
 end
 
 namespace :fpga do
-  sources = Dir["#{FPGA_BOARD_DIR}/*.v", "#{FPGA_BOARD_DIR}/*.cst", "fpga/rtl/**/*.v"]
+  sources = Dir["#{FPGA_BOARD_DIR}/*.v", "#{FPGA_BOARD_DIR}/*.cst", "#{FPGA_BOARD_DIR}/*.sdc", "fpga/rtl/**/*.v"]
 
   desc "Synthesise, place and route, and pack #{FPGA_BITSTREAM} (TOP=module, default safe_top)"
   task build: FPGA_BITSTREAM
@@ -64,10 +64,11 @@ namespace :fpga do
     pnr = "#{FPGA_BUILD}/#{FPGA_TOP}_pnr.json"
     sh fpga_tool("yosys"), "-q", "-l", "#{FPGA_BUILD}/yosys.log", "-p",
        "read_verilog #{verilog.join(" ")}; synth_gowin -top #{FPGA_TOP} -json #{json}; stat"
+    # The demod and sync run at 40 MHz, nextpnr's target for every clock but those a TOP.sdc beside the .cst names.
+    sdc = "#{FPGA_BOARD_DIR}/#{FPGA_TOP}.sdc"
     sh fpga_tool("nextpnr-himbaechel"), "--json", json, "--write", pnr,
        "--device", FPGA_DEVICE, "--vopt", "family=#{FPGA_FAMILY}",
-       # The demod and sync run at 40 MHz; nextpnr checks every clock against this one target.
-       "--vopt", "cst=#{FPGA_BOARD_DIR}/#{FPGA_TOP}.cst", "--freq", "40",
+       "--vopt", "cst=#{FPGA_BOARD_DIR}/#{FPGA_TOP}.cst", "--freq", "40", *(File.exist?(sdc) ? ["--sdc", sdc] : []),
        "--report", "#{FPGA_BUILD}/report.json", "--log", "#{FPGA_BUILD}/nextpnr.log", "-q"
     sh fpga_tool("gowin_pack"), "-d", FPGA_FAMILY, "-o", FPGA_BITSTREAM, pnr
   end

@@ -149,3 +149,30 @@ Slots agree with a batch decode of the same 4M samples:
 Decision error with complex interpolation, before the LMS step change, against the phase line: 191225 -19.24 against -19.29 dB on |k| < 300 and -12.90 against -13.05 dB on the outer bins; 191206 -17.92 against -18.13 dB and -10.13 against -10.87 dB.
 
 The RTL takes a bin every two clocks: each multiplier serves two stages, one in each clock, nine in the pass and five in the input block, and two more for the once-a-symbol products. Per symbol it is busy for at most 2,081 clocks, which fits a 60 MHz clock (2,346 a symbol) or anything faster. Synthesised on its own (yosys, before place and route): 5.6k LUT, 1k MUX2, 2.5k ALU, 5.6k flip-flops, 19 MULT18, 18 block RAM halves and 90 RAM16. `models/hdz_sb_check.py` holds it bit for bit with the model: 1,400 symbols of 191225 and 1,500 each of 191206 and 191250.
+
+### Stage B in the HDZero image
+
+`hdz_top` (build 8) runs stage B (`fpga/rtl/hdz_sb.v`) and drops the CP detector and the 40 MHz spectra bus to make room.
+
+- The front end gives stage B its bins on `clk40`: each bin times G[k] A >> 9 to 12 bits, in the FFT's order, with the symbol's window offset mod 1024 and its resync flag (`hdz_front.v`'s `sb_*` port, bit for bit with the model: `models/hdz_front_check.py`).
+- Stage B runs on 67.5 MHz, the free CLKOUTD of the 27 MHz PLL, so a symbol is 2,640 of its clocks against at most 2,038 busy. Async FIFOs carry the bins in and the bus words out.
+- On the bus, register 0x2a bit 0 puts stage B's words out with FM's timing (PCLK 13.33 MHz), a word each PCLK, idle (0) when there's none:
+
+| D13..D12 | D11..D0 |
+| --- | --- |
+| 01 | three slots, the first in D3..D0 |
+| 10 | the symbol's count, after its slots |
+| 11 | training, data, frame start, special, the pilot offset (5 bits), slots in the last slot word (2 bits: 0 none, 3 full), 0 |
+| 00 | idle |
+
+About 280 words a data symbol, 7.2M words a second, half the bus.
+
+- 0x2b bit 0 is set (sticky) if a symbol arrived while stage B was still on the last; 0x2c-0x2d count the symbols it has worked.
+- 0x2e is the whole-bin carrier offset stage B reads its bins at, signed, -1 at power-up. The 2026-11-04 VTX sat at -1, the event's at +1 ([the event captures](experiments/2026-11-18-event-captures.md)); at the wrong offset no frame decodes.
+- `hdzrx/slots.c` (`hz_receive_slots`) assembles frames from the words as the model's `assemble()` does and decodes them, on the Mac (`hdzrx_host --slots FILE`) and the P4 (`iq grab N slots`, `hdz decode src=slots`).
+
+`models/hdz_sb_check.py --top` runs `hdz_sb.v` with its clock crossings and bus words in iverilog: 900 symbols of 191225 bit for bit (`--kshift=N` for another offset), and the C receiver on its words gives frame 0 slot for slot as the model's, which decodes to the picture (with the speckle of the bins batch decoding would conceal).
+
+Fitting it took four changes beyond stage B's own: the FFT's twiddles on three products, the CP detector's 8x9 products on MULT9, stage B's re/im shifter pairs shared across the beat, and the resampler at 4 taps (0.1-0.4 dB of decision error). nextpnr places a GW2AR-18 DSP mix only when 2 x MULT18 + MULT9 <= 88 (synthetic designs: 36 + 16 places, 37 + 16 and 36 + 17 don't), and its "utilisation limit" error at 76-78% LUT4 was as often the DSP as the logic. Build 8: 74% LUT4, 38% ALU, 42 of 46 BSRAMs, 34 MULT18 and 10 MULT9; clk_sb 74.8 MHz against 67.5 (`hdz_top.sdc`), clk40 60.1 against 40.
+
+On the Nano from SRAM, build 8 passes the P4's self-check, stage B keeps up with every symbol (its counter runs, no overrun), and `iq grab 400000 slots` then `hdz run src=slots` parses 760 symbols from the 30 ms of words. Without an HDZero signal it decodes no frame; that waits for one on air.
