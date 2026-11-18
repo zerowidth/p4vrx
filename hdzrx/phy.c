@@ -822,6 +822,55 @@ static int back_end(rx_t *rp, const hz_opts *o, hz_info *info, hz_frame_cb cb, v
     return frames;
 }
 
+/* The sign walk in one direction, from 444 down: each pilot's neighbours below it to the next pilot follow it, as
+ * one descending pass makes them. */
+static void sign_walk_down(const hz_cf *Z, hz_cf *H)
+{
+    hz_cf prev = 1;
+    int have = 0;
+    for (int k = 0; k < HZ_N; ++k) H[k] = 1;
+    for (int b = 444; b >= -444; --b) {
+        if (!is_active(b)) continue;
+        hz_cf z = Z[b + 512];
+        int p = -1;
+        for (int i = 0; i < NCONT; ++i)
+            if (CONT[i] == b) p = i;
+        hz_cf h = p >= 0 ? z * CONT_VALUE[p] : !have ? z : cabsf(z - prev) <= cabsf(-z - prev) ? z : -z;
+        H[b + 512] = h;
+        prev = h, have = 1;
+    }
+}
+
+/* Divide by H, then turn and scale by the pilots: one phase line and one gain a symbol, no interpolation. */
+static void equalize_simple(const hz_cf *St, const hz_cf *H, hz_cf *out)
+{
+    float ph[NCONT], a, b, g = 0;
+    for (int p = 0; p < NCONT; ++p) {
+        hz_cf r = St[CONT[p] + 512] / (H[CONT[p] + 512] * CONT_VALUE[p]);
+        ph[p] = atan2f(cimagf(r), crealf(r));
+        g += cabsf(r);
+    }
+    unwrap(ph, NCONT);
+    linfit(ph, &a, &b);
+    g /= NCONT;
+    for (int i = 0; i < HZ_N; ++i) out[i] = St[i] / H[i] * expj(-(a + b * (i - 512))) / (g + 1e-9f);
+}
+
+/* Plain LMS, no normalisation: the symbols are already near unit power. */
+static void track_plain(hz_cf *E, int off, hz_cf *w, float mu)
+{
+    for (int k = 0; k < HZ_N; ++k) {
+        int kk = k - 512;
+        if (!is_active(kk)) continue;
+        hz_cf z = E[k] * w[k];
+        if (pymod(kk, 32) != off && !is_cont(kk)) {
+            hz_cf d = qam_level(crealf(z)) + I * qam_level(cimagf(z));
+            w[k] += mu * (d - z) * conjf(E[k]);
+        }
+        E[k] = z;
+    }
+}
+
 /* Stage B as the Nano would run it (docs/hdzero-fpga.md), one symbol at a time with nothing from later symbols:
  * training runs by the coherence of neighbouring symbols, the channel from each run's symbols turned onto the
  * first one's phase, per-symbol pilot equalisation, a per-bin LMS tracker carried from frame to frame, the scattered-
@@ -881,7 +930,8 @@ static int stream_back_end(rx_t *rp, const hz_opts *o, hz_info *info, hz_frame_c
             if (run >= 10) {
                 /* the run is over: this is the frame's first data symbol */
                 for (int k = 0; k < HZ_N; ++k) Z[k] /= run + 1;
-                sign_walk(Z, H);
+                if (o->stream & 2) sign_walk_down(Z, H);
+                else sign_walk(Z, H);
                 have_h = 1;
                 if (o0_b >= 0) o0 = pymod(o0 - 8 * (t - o0_b), 32), o0_b = t;
                 frame_b = t;
@@ -895,7 +945,8 @@ static int stream_back_end(rx_t *rp, const hz_opts *o, hz_info *info, hz_frame_c
         }
         if (!hi && have_h) {
             int j = frame_b >= 0 ? t - frame_b : -1;
-            equalize(X, H, E);
+            if (o->stream & 4) equalize_simple(X, H, E);
+            else equalize(X, H, E);
             if (o0 < 0 && j >= 0 && j < nd) {
                 /* the first frame: the scattered-pilot classes' boost, to find the offset */
                 double cm[4] = {0};
@@ -921,7 +972,8 @@ static int stream_back_end(rx_t *rp, const hz_opts *o, hz_info *info, hz_frame_c
             }
             if (o0 >= 0 && o0_b >= 0) {
                 int off = pymod(o0 - 8 * (t - o0_b), 32);
-                track_bins(&E, &off, 1, 1, wt, 0.05f);
+                if (o->stream & 8) track_plain(E, off, wt, 0.05f);
+                else track_bins(&E, &off, 1, 1, wt, 0.05f);
                 int n = points(E, off, 1, pts, bins);
                 kind[t] = is_special(pts, n) ? 2 : 1;
                 for (int i = 0; i < n; ++i) sym_slots[(size_t)t * MAX_PTS + i] = slot_bits(pts[i], i);

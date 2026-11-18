@@ -72,3 +72,18 @@ On 200 ms of 191206, 191225 and 191250 (11 frames each), decision error on |k| <
 | Agreement with batch, 191225 | | 74-97% | 88-96% |
 
 The tracker's decision error is optimistic (it adapts toward its own decisions), but its slots also agree with the batch decode better than the previous frame's trim does. It is the plan for stage B: per bin a tap (1,024 complex words, one block RAM), per data bin a decision, an error and an update, which is one complex multiply-accumulate a bin at the symbol rate. The outer bins (300-444) on 191250 lose about 1 dB against batch, and the noisy-bin flags from the previous frame conceal more records; both are open.
+
+### Stage B streamed, symbol by symbol
+
+`hdzrx_host --words W --stream N` runs stage B as the Nano would: one symbol at a time, nothing from later symbols. It finds training runs by the coherence of neighbouring symbols (over 0.6, 10 or more), builds the channel from each run's symbols turned onto one phase (the run's first symbol left out, as hdzrx does), equalises with the pilots, tracks each bin with the LMS, takes the scattered-pilot offset from the first frame and predicts it after, and puts out every non-training symbol's slots; frames are assembled the way the P4 would (data after a run, X two before the next), with the 0/180 degree choice from the HP bits. The first frame only seeds the offset and the tracker.
+
+Slots agreeing with the batch decode, frame by frame, on the model's spectra of the first 4M samples:
+
+| | 191225 | 191206 | 191250 |
+| --- | --- | --- | --- |
+| Streamed (`--stream 1`) | 96, 95, 81% | 90, 84, 95, 96% | 83, 80, 80, 79% |
+| Sign walk down only, one pass (`3`) | 90, 95, 75% | 90, 84, 95, 96% | |
+| One phase line and one gain a symbol (`5`) | 89, 76, 9% | 77, 7, 7, 13% | |
+| LMS without normalising (`9`) | 90, 90, 64% | 86, 63, 72, 73% | |
+
+So for the RTL: the one-direction walk (it lets a single descending pass build H, equalise and demap), but hdzrx's pilot interpolation of gain and phase across bins and the normalised LMS, both with reciprocals from lookup tables. The streamed picture is clean apart from the speckle that concealment would hide.
