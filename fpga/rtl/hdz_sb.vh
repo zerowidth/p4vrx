@@ -1,5 +1,7 @@
 // Written by models/hdz_stageb.py tables(): stage B's constants.
 localparam signed [15:0] GAIN_Q11 = 3373;
+localparam [31:0] SEED_HP = 32'hd8a59317;
+localparam [31:0] SEED_LP = 32'h5738d122;
 localparam signed [24:0] LV_A = 916, LV_2A = 1832, LV_T = 1374;
 function signed [11:0] cont_pos(input [4:0] q);
     case (q)

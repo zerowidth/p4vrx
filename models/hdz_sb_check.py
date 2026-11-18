@@ -15,7 +15,7 @@ import hdz_front as F  # noqa: E402
 import hdz_stageb as S  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RTL = ["hdz_sb_in.v", "hdz_sb_pass.v", "hdz_cordic.v", "hdz_recip.v"]
+RTL = ["hdz_sb_in.v", "hdz_sb_pass.v", "hdz_cordic.v"]
 
 
 def main(prefix, nsym=1400):
@@ -33,7 +33,7 @@ def main(prefix, nsym=1400):
                 vr, vi = st["vin"][t]
                 f.write("".join(f"{a} {b}\n" for a, b in zip(vr, vi)))
         os.makedirs(os.path.join(d, "fpga/rtl"))
-        for h in ("hdz_nco.hex", "hdz_recip.hex", "hdz_sb_scr.hex"):
+        for h in ("hdz_nco.hex", "hdz_recip.hex"):
             os.symlink(os.path.join(ROOT, "fpga/rtl", h), os.path.join(d, "fpga/rtl", h))
         subprocess.run(["iverilog", "-g2012", "-I", os.path.join(ROOT, "fpga/rtl"), "-o", os.path.join(d, "tb"),
                         os.path.join(ROOT, "fpga/sim/hdz_sb_tb.v")] + [os.path.join(ROOT, "fpga/rtl", r) for r in RTL],

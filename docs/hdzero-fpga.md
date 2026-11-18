@@ -130,20 +130,22 @@ Two changes to the model came with that RTL:
 
 ### Fitting stage B
 
-Synthesised on its own, that RTL took 108 MULT18 and 18 MULT36, against the 24 MULT18 the front end leaves, and about 17k LUT4. So the model now holds every value to a width that lets each product fit one 18x18 multiplier:
+Synthesised on its own, the first RTL took 108 MULT18 and 18 MULT36, against about 11 MULT18-equivalents the front end leaves (24 MULT18 and 25 MULT9 used of 48), and about 15k LUT4 with ALUs, against about 10k left. The model now holds every value to a width that lets each product fit one 18x18 multiplier, and drops what costs most for least:
 
-- Z saturates at 18 bits, e1 at 16, E at 17, z at 16 and the taps at 18. The gain g is capped at 2^17 - 1.
-- 1/H is per bin: H shifted so its larger part has 15 bits, the reciprocal of that, and the shift. This drops the global shift, so 1/H can be built during each training symbol from that symbol's Z.
-- The coherence sums are shifted together under 2^17 before the test.
-- The LMS step's numerator is shifted under 2^17 before its table product.
-- The pilot phases, unwrapped, are interpolated between the pilots directly. hdzrx fits a line and interpolates the residual, which is the same but for rounding, and the line fit's wide products are gone.
+- Z saturates at 18 bits, e1 at 16, E at 17 (symmetric, ±65,535), z at 16 and the taps at 18.
+- 1/H is per bin: H shifted so its larger part has 15 bits, the reciprocal of that, and the shift. With no global shift, 1/H is built during each training symbol from that symbol's Z, into a spare bank.
+- The coherence sums are shifted together under 2^17 before the test, and the run's phase CORDIC takes the sum shifted under 2^15.
+- The pilots correct each bin by their complex inverse, 2^22 / (e1 v), interpolated between pilots, in place of hdzrx's phase line, residual and gain. That removes the per-pilot CORDIC, the phase table read and the gain reciprocal, and three of the products a bin.
+- The LMS step is e u >> 14, with u = 2^24 conj(E) / |E|^2 from the reciprocal table, the same path as the pilots' inverse.
 
-Slots agree with a batch decode of the same 4M samples as well as before, within 0.1 point per frame:
+Slots agree with a batch decode of the same 4M samples:
 
-| | Before | Narrowed |
+| | Line, residual, gain | Now |
 | --- | --- | --- |
-| 191225 | 89.1, 94.0, 80.6, 91.6% | 89.1, 94.0, 80.6, 91.6% |
-| 191206 | 85.7, 82.4, 92.7, 93.8% | 85.7, 82.4, 92.6, 93.8% |
-| 191250 | 81.9, 77.8, 79.3, 72.0% | 82.0, 77.8, 79.3, 72.0% |
+| 191225 | 89.1, 94.0, 80.6, 91.6% | 89.3, 93.6, 78.8, 91.6% |
+| 191206 | 85.7, 82.4, 92.7, 93.8% | 85.4, 80.9, 92.5, 93.6% |
+| 191250 | 81.9, 77.8, 79.3, 72.0% | 82.0, 77.6, 79.2, 72.1% |
 
-The RTL is being reworked to match.
+Decision error with complex interpolation, before the LMS step change, against the phase line: 191225 -19.24 against -19.29 dB on |k| < 300 and -12.90 against -13.05 dB on the outer bins; 191206 -17.92 against -18.13 dB and -10.13 against -10.87 dB.
+
+The RTL takes a bin every two clocks: each multiplier serves two stages, one in each clock, nine in the pass and five in the input block, and two more for the once-a-symbol products. Per symbol it is busy for at most 2,081 clocks, which fits a 60 MHz clock (2,346 a symbol) or anything faster. Synthesised on its own (yosys, before place and route): 5.6k LUT, 1k MUX2, 2.5k ALU, 5.6k flip-flops, 19 MULT18, 18 block RAM halves and 90 RAM16. `models/hdz_sb_check.py` holds it bit for bit with the model: 1,400 symbols of 191225 and 1,500 each of 191206 and 191250.

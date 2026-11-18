@@ -92,7 +92,7 @@ def cordic(x, y):
     input first shifted under 2^23 and the magnitude shifted back."""
     x, y = int(x), int(y)
     sh = 0
-    while max(abs(x), abs(y)) >= (1 << 23):
+    while max(abs(x), abs(y)) >= (1 << 15):
         x, y, sh = x >> 1, y >> 1, sh + 1
     z = 0
     if x < 0:
@@ -226,24 +226,19 @@ def inverse(Hr, Hi):
 
 
 def equalise(xr, xi, invr, invi, inve):
-    """X / H, then the pilots' phase (line plus interpolated residual) and gain (interpolated) divided out; Q11."""
+    """X / H, then divided by the pilots: each pilot's inverse, 2^22 / (e1 v), interpolated between pilots as a
+    complex number, times e1, so the pilots come to 2048 (Q11)."""
     e1r = sat((xr * invr - xi * invi) >> (15 + inve), 16)
     e1i = sat((xr * invi + xi * invr) >> (15 + inve), 16)
     idx = CONT + 512
-    pr, pi = e1r[idx] * CONT_VALUE, e1i[idx] * CONT_VALUE
-    cv = [cordic(a, b) for a, b in zip(pr, pi)]
-    ph = np.array([c[0] for c in cv], np.int64)                    # 2^-16 turns
-    amp = np.array([c[1] for c in cv], np.int64)                   # |r| times the CORDIC gain
-    ph = np.where(ph >= 32768, ph - 65536, ph)
-    ph = np.concatenate([[ph[0]], ph[0] + np.cumsum(((np.diff(ph) + 32768) % 65536) - 32768)])   # unwrap
-    # hdzrx's line through the pilot phases plus the residual interpolated between them is, but for rounding,
-    # the phases interpolated
-    theta = interp(B, CONT, ph)
-    a_k = np.maximum(interp(B, CONT, amp), 1)
-    # turn by -theta, scale by 2^11 x gain / a_k: the pilots come to 2048
-    rr, ri = rot(e1r, e1i, -(theta >> 6))
-    g = np.minimum(times_recip(np.full(N, CORDIC_GAIN_Q11, np.int64), a_k) >> 17, (1 << 17) - 1)
-    return sat((rr * g) >> 11, 17), sat((ri * g) >> 11, 17)
+    qr, qi = e1r[idx] * CONT_VALUE, e1i[idx] * CONT_VALUE
+    m = qr * qr + qi * qi
+    # 17 bits each, so e1 c is a three-multiplier product
+    cr = sat(times_recip(qr, m) >> 6, 17)
+    ci = sat(times_recip(-qi, m) >> 6, 17)
+    kr, ki = sat(interp(B, CONT, cr), 17), sat(interp(B, CONT, ci), 17)
+    # symmetric, so -Er - Ei stays within 18 bits in the LMS step's product
+    return np.clip((e1r * kr - e1i * ki) >> 11, -65535, 65535), np.clip((e1r * ki + e1i * kr) >> 11, -65535, 65535)
 
 
 def interp(k, xp, fp):
@@ -282,21 +277,22 @@ def track(er, ei, wr, wi, off):
     upd = ACTIVE & ~IS_CONT & ((B % 32) != off)
     dr, di = level(zr), level(zi)
     xr_, xi_ = dr - zr, di - zi
-    m = er * er + ei * ei
-    # w += mu e conj(E) / |E|^2, in Q14
-    nr = xr_ * er + xi_ * ei
-    ni = xi_ * er - xr_ * ei
-    # nr, ni brought under 2^17 first, so the table product fits one multiplier: g = nr 2^14 / (16 m)
-    s1 = np.maximum(bitlen(np.maximum(np.maximum(np.abs(nr), np.abs(ni)), 1)) - 17, 0)
-    bl = bitlen(np.maximum(m, 1))
-    mm = np.where(bl >= 9, np.maximum(m, 1) >> np.maximum(bl - 9, 0), np.maximum(m, 1) << np.maximum(9 - bl, 0))
-    sh = bl - 20 + (28 - 14 + MU_SHIFT) - s1
-    pr, pi = (nr >> s1) * RECIP[mm], (ni >> s1) * RECIP[mm]
-    gr = np.where(sh >= 0, pr >> np.maximum(sh, 0), pr << np.maximum(-sh, 0))
-    gi = np.where(sh >= 0, pi >> np.maximum(sh, 0), pi << np.maximum(-sh, 0))
+    # w += mu e conj(E) / |E|^2, in Q14: u = 2^24 conj(E) / |E|^2 by the table, 17 bits, then e u >> 14
+    m = np.maximum(er * er + ei * ei, 1)
+    bl = bitlen(m)
+    mm = np.where(bl >= 9, m >> np.maximum(bl - 9, 0), m << np.maximum(9 - bl, 0))
+    ur = sat(shift(er * RECIP[mm], bl - 16), 17)
+    ui = sat(shift(-ei * RECIP[mm], bl - 16), 17)
+    gr = (xr_ * ur - xi_ * ui) >> (14 + MU_SHIFT - 4)
+    gi = (xr_ * ui + xi_ * ur) >> (14 + MU_SHIFT - 4)
     wr[:] = np.where(upd, sat(wr + gr, 18), wr)
     wi[:] = np.where(upd, sat(wi + gi, 18), wi)
     return zr, zi
+
+
+def shift(v, s):
+    """v shifted right by s, left where s is negative."""
+    return np.where(s >= 0, v >> np.maximum(s, 0), v << np.maximum(-s, 0))
 
 
 def level(v):
@@ -341,14 +337,14 @@ def assemble(out, nd=409):
 
 
 def tables(out_dir):
-    """The descrambler ROM and the constants header the stage B RTL reads."""
-    with open(os.path.join(out_dir, "hdz_sb_scr.hex"), "w") as f:
-        for n in range(824):
-            f.write(f"{SCR_HP[2 * n] | SCR_HP[2 * n + 1] << 1 | SCR_LP[2 * n] << 2 | SCR_LP[2 * n + 1] << 3:x}\n")
+    """The constants header the stage B RTL reads."""
     gaps = np.diff(CONT)
     with open(os.path.join(out_dir, "hdz_sb.vh"), "w") as f:
         f.write("// Written by models/hdz_stageb.py tables(): stage B's constants.\n")
         f.write(f"localparam signed [15:0] GAIN_Q11 = {CORDIC_GAIN_Q11};\n")
+        # the scramblers' first 32 bits, bit k the kth: the RTL steps them two bits a slot
+        for name, seed in (("SEED_HP", "11101000110010011010010100011011"), ("SEED_LP", "01000100100010110001110011101010")):
+            f.write(f"localparam [31:0] {name} = 32'h{sum(int(c) << k for k, c in enumerate(seed)):08x};\n")
         f.write(f"localparam signed [24:0] LV_A = {A}, LV_2A = {2 * A}, LV_T = {3 * A // 2};\n")
         for name, vals, w in (("cont_pos", CONT, 11), ("gap_k", [GAP_K[int(g)] for g in gaps], 17),
                               ("gap_gk", [GAP_K[int(g)] * int(g) for g in gaps], 17)):

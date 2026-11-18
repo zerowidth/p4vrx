@@ -1,8 +1,11 @@
 // Stage B's input (models/hdz_stageb.py, step 1 and the coherence of step 2): the front end's 12-bit bins, in the
 // FFT's bit-reversed order, go to natural order shifted by the whole-bin CFO, turned by exp(-j 2 pi n off / 1024) to
 // undo the window's timing corrections, and into one of two symbol buffers. Meanwhile each bin is compared with the
-// same bin of the symbol before: sum X conj(P), |X|^2 and |P|^2 over the active bins. At the symbol's end `done`
-// gives the sums and the buffer it filled. A second read port lets stage B's pass read the finished symbol.
+// same bin of the symbol before: sum X conj(P) and |X|^2 over the active bins; |P|^2 is the symbol before's |X|^2. At
+// the symbol's end `done` gives the sums and the buffer it filled. The pass reads the buffer and the NCO table through
+// second ports.
+//
+// Bins come at least two clocks apart: each multiplier serves one bin for two clocks, five in all.
 module hdz_sb_in (
     input  wire               clk,
     input  wire               in_v,
@@ -12,11 +15,13 @@ module hdz_sb_in (
     input  wire        [11:0] in_off,      // the symbol's window offset (with its first bin)
     input  wire               in_resync,
     input  wire signed [3:0]  kshift,
-    // the pass's read port: bank and bin index (bin + 512)
+    // the pass's ports: buffer bank and bin index (bin + 512); NCO table index
     input  wire               rd_bank,
     input  wire        [9:0]  rd_addr,
     output reg  signed [12:0] rd_re = 0,
     output reg  signed [12:0] rd_im = 0,
+    input  wire        [9:0]  lut_addr,
+    output reg         [23:0] lut_q = 0,
     output reg                done = 0,
     output reg                done_bank = 0,
     output reg                done_coherent = 0,   // a symbol before it, and no resync between
@@ -25,104 +30,128 @@ module hdz_sb_in (
     output reg         [39:0] ex = 0,
     output reg         [39:0] ep = 0
 );
-    // ---- s0: natural index, bin, table index
+    reg [23:0] lut [0:1023];
+    initial $readmemh("fpga/rtl/hdz_nco.hex", lut);
+    reg [25:0] buff [0:2047];
+    integer k;
+    initial for (k = 0; k < 2048; k = k + 1) buff[k] = 0;
+
+    // c: natural index, bin, table index; the turn read
     function [9:0] bitrev(input [9:0] p);
         integer b;
         for (b = 0; b < 10; b = b + 1) bitrev[b] = p[9 - b];
     endfunction
     wire [9:0] n = bitrev(in_pos);
     wire signed [11:0] n_s = n[9] ? $signed({2'b11, n}) : $signed({2'b00, n});
-    wire signed [11:0] bin = n_s - kshift;                    // the bin this natural index lands on
-    wire signed [11:0] idx12 = bin + 12'sd512;       // mod 1024, as the model wraps
-    wire [21:0] noff = n * in_off;
+    wire signed [11:0] bin = n_s - kshift;
+    wire signed [11:0] idx12 = bin + 12'sd512;
+    wire [19:0] noff = n * in_off[9:0];        // only the turn mod 1024 matters
     wire [9:0] t_idx = -noff[9:0];
-    reg [23:0] lut [0:1023];
-    initial $readmemh("fpga/rtl/hdz_nco.hex", lut);
-    reg [23:0] lut_q = 0;
-    reg s1_v = 0, s1_first = 0, s1_last = 0, s1_ok = 0;
+    reg [23:0] lut_a = 0;
+    reg [6:0] v = 0;                  // v[k]: the bin that arrived k + 1 clocks ago
+    reg bank = 0;                     // the bank being filled
+    reg s1_first = 0, s1_last = 0, s1_resync = 0, s1_bank = 0;
     reg [9:0] s1_i = 0;
     reg signed [11:0] s1_re = 0, s1_im = 0;
-    reg s1_resync = 0;
     always @(posedge clk) begin
-        s1_v <= in_v;
+        v <= {v[5:0], in_v};
         if (in_v) begin
-            lut_q <= lut[t_idx];
+            lut_a <= lut[t_idx];
             s1_i <= idx12[9:0];
-            s1_ok <= 1'b1;
             s1_re <= in_re;
             s1_im <= in_im;
             s1_first <= in_pos == 0;
             s1_last <= in_pos == 1023;
             s1_resync <= in_resync;
+            s1_bank <= in_pos == 0 ? ~bank : bank;
+            if (in_pos == 0) bank <= ~bank;
         end
+        lut_q <= lut[lut_addr];
     end
 
-    // ---- s1: turn (Q11 table, rounded)
-    wire signed [11:0] lc = lut_q[11:0], ls = lut_q[23:12];
-    wire signed [25:0] xr = s1_re * lc - s1_im * ls + 26'sd1024, xi = s1_re * ls + s1_im * lc + 26'sd1024;
-    reg s2_v = 0, s2_first = 0, s2_last = 0, s2_ok = 0, s2_resync = 0;
-    reg [9:0] s2_i = 0;
-    reg signed [12:0] s2_re = 0, s2_im = 0;
+    // c+1, c+2: the turn, (a + jb)(c + jd) as c(a + b) - b(c + d) and c(a + b) + a(d - c), rounded from Q11
+    wire signed [11:0] lc = lut_a[11:0], ls = lut_a[23:12];
+    wire signed [12:0] ab = s1_re + s1_im, dc = ls - lc, cd = lc + ls;
+    reg signed [25:0] k1 = 0, k2 = 0;
+    // U0 takes k1 then k3; U1 k2
+    wire signed [25:0] u0 = v[0] ? lc * ab : s1_im * cd;
+    wire signed [25:0] k3 = u0;
+    reg signed [12:0] x_re = 0, x_im = 0;
+    reg x_first = 0, x_last = 0, x_resync = 0, x_bank = 0;
+    reg [9:0] x_i = 0;
     always @(posedge clk) begin
-        s2_v <= s1_v;
-        if (s1_v) begin
-            s2_re <= xr >>> 11;
-            s2_im <= xi >>> 11;
-            s2_i <= s1_i;
-            s2_ok <= s1_ok;
-            s2_first <= s1_first;
-            s2_last <= s1_last;
-            s2_resync <= s1_resync;
+        if (v[0]) begin
+            k1 <= u0;
+            k2 <= s1_re * dc;
+        end
+        if (v[1]) begin
+            x_re <= (k1 - k3 + 26'sd1024) >>> 11;
+            x_im <= (k1 + k2 + 26'sd1024) >>> 11;
+            x_i <= s1_i;
+            x_first <= s1_first;
+            x_last <= s1_last;
+            x_resync <= s1_resync;
+            x_bank <= s1_bank;
         end
     end
 
-    // ---- s2: write the bin; the coherence copy reads the other bank's same bin (one clock, so read at s1)
-    reg bank = 0;             // the bank being filled
-    reg [25:0] buf_c [0:2047];
-    reg [25:0] buf_p [0:2047];
-    integer k;
-    initial for (k = 0; k < 2048; k = k + 1) begin buf_c[k] = 0; buf_p[k] = 0; end
-    reg [25:0] prev_q = 0;
-    wire cur_bank = s1_v && s1_first ? ~bank : bank;          // a new symbol starts a new bank
+    // c+3: write; c+4: read the symbol before's bin. Port A does both, port B is the pass's.
+    reg signed [12:0] p_re = 0, p_im = 0;
+    reg signed [12:0] y_re = 0, y_im = 0;
+    reg y_first = 0, y_last = 0, y_resync = 0, y_bank = 0;
+    reg [9:0] y_i = 0;
+    wire [10:0] a_addr = v[2] ? {x_bank, x_i} : {~x_bank, x_i};
     always @(posedge clk) begin
-        prev_q <= buf_c[{~cur_bank, s1_i}];
-        if (s2_v && s2_ok) begin
-            buf_c[{bank, s2_i}] <= {s2_re, s2_im};
-            buf_p[{bank, s2_i}] <= {s2_re, s2_im};
+        if (v[2]) buff[a_addr] <= {x_re, x_im};
+        if (v[3]) {p_re, p_im} <= buff[a_addr];
+        {rd_re, rd_im} <= buff[{rd_bank, rd_addr}];
+        if (v[3]) begin
+            y_re <= x_re;
+            y_im <= x_im;
+            y_i <= x_i;
+            y_first <= x_first;
+            y_last <= x_last;
+            y_resync <= x_resync;
+            y_bank <= x_bank;
         end
-        {rd_re, rd_im} <= buf_p[{rd_bank, rd_addr}];
     end
-    always @(posedge clk) if (s1_v && s1_first) bank <= ~bank;
 
-    // ---- s3: sums over the active bins
-    wire signed [11:0] b2 = $signed({2'b0, s2_i}) - 12'sd512;
-    wire active = s2_ok && b2 >= -444 && b2 <= 444 && !(b2 >= -7 && b2 <= 3);
-    wire signed [12:0] pr = prev_q[25:13], pi = prev_q[12:0];
+    // c+5, c+6: X conj(P) as c(a + b) - b(c + d) and c(a + b) + a(d - c) with c + jd = conj(P); |X|^2
+    wire signed [11:0] b2 = $signed({2'b0, y_i}) - 12'sd512;
+    wire active = b2 >= -444 && b2 <= 444 && !(b2 >= -7 && b2 <= 3);
+    wire signed [13:0] yab = y_re + y_im, pdc = -p_im - p_re, pcd = p_re - p_im;
+    reg signed [27:0] c1 = 0, c2 = 0, c4 = 0;
+    // U2 takes c1 then c3, U3 c2 then c5, U4 c4
+    wire signed [27:0] u2 = v[4] ? p_re * yab : y_im * pcd;
+    wire signed [27:0] u3 = v[4] ? y_re * pdc : y_im * y_im;
+    wire signed [27:0] c3 = u2, c5 = u3;
     reg have_prev = 0, coherent = 0;
     reg signed [39:0] a_re = 0, a_im = 0;
-    reg [39:0] a_ex = 0, a_ep = 0;
-    wire signed [26:0] c_re = s2_re * pr + s2_im * pi, c_im = s2_im * pr - s2_re * pi;
-    wire signed [26:0] c_ex = s2_re * s2_re + s2_im * s2_im, c_ep = pr * pr + pi * pi;
-    wire signed [39:0] t_re = (s2_first ? 40'sd0 : a_re) + (active ? c_re : 27'sd0);
-    wire signed [39:0] t_im = (s2_first ? 40'sd0 : a_im) + (active ? c_im : 27'sd0);
-    wire signed [39:0] t_ex = (s2_first ? 40'sd0 : $signed(a_ex)) + (active ? c_ex : 27'sd0);
-    wire signed [39:0] t_ep = (s2_first ? 40'sd0 : $signed(a_ep)) + (active ? c_ep : 27'sd0);
+    reg [39:0] a_ex = 0, ex_prev = 0;
+    wire signed [39:0] t_re = (y_first ? 40'sd0 : a_re) + (active ? c1 - c3 : 28'sd0);
+    wire signed [39:0] t_im = (y_first ? 40'sd0 : a_im) + (active ? c1 + c2 : 28'sd0);
+    wire signed [39:0] t_ex = (y_first ? 40'sd0 : $signed(a_ex)) + (active ? c4 + c5 : 28'sd0);
     always @(posedge clk) begin
         done <= 0;
-        if (s2_v) begin
+        if (v[4]) begin
+            c1 <= u2;
+            c2 <= u3;
+            c4 <= y_re * y_re;
+        end
+        if (v[5]) begin
             a_re <= t_re;
             a_im <= t_im;
             a_ex <= t_ex;
-            a_ep <= t_ep;
-            if (s2_first) coherent <= have_prev && !s2_resync;
-            if (s2_last) begin
+            if (y_first) coherent <= have_prev && !y_resync;
+            if (y_last) begin
                 done <= 1;
-                done_bank <= bank;
-                done_coherent <= s2_first ? have_prev && !s2_resync : coherent;
+                done_bank <= y_bank;
+                done_coherent <= y_first ? have_prev && !y_resync : coherent;
                 num_re <= t_re;
                 num_im <= t_im;
                 ex <= t_ex;
-                ep <= t_ep;
+                ep <= ex_prev;
+                ex_prev <= t_ex;
                 have_prev <= 1;
             end
         end

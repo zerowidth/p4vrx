@@ -1,7 +1,10 @@
 // Vectoring CORDIC as cordic() in models/hdz_stageb.py: (x, y) to its angle in 2^-16 turns and its magnitude times
-// 1.6468. The input is first shifted right, a bit a clock, until both are under 2^23, and the magnitude shifted back.
-// One result at a time: `start`, then `done` some 16-30 clocks later.
-module hdz_cordic (
+// 1.6468. The input is first shifted right, a bit a clock, until both are under 2^15, and the magnitude shifted back.
+// One result at a time: `start`, then `done` some 16-30 clocks later. W is the internal width: 40 takes any 40-bit
+// input; inputs already under 2^15 need only 18.
+module hdz_cordic #(
+    parameter W = 40
+) (
     input  wire               clk,
     input  wire               start,
     input  wire signed [39:0] x_in,
@@ -15,9 +18,9 @@ module hdz_cordic (
     reg [1:0] st = 0;
     reg [3:0] it = 0;
     reg [5:0] sh = 0;
-    reg signed [39:0] x = 0, y = 0;
+    reg signed [W-1:0] x = 0, y = 0;
     reg [15:0] z = 0;
-    wire [39:0] ax = x[39] ? -x : x, ay = y[39] ? -y : y;
+    wire [W-1:0] ax = x[W-1] ? -x : x, ay = y[W-1] ? -y : y;
     always @(posedge clk) begin
         done <= 0;
         case (st)
@@ -27,7 +30,7 @@ module hdz_cordic (
                 sh <= 0;
                 st <= 1;
             end
-            1: if (ax >= (40'd1 << 23) || ay >= (40'd1 << 23)) begin
+            1: if (W > 18 && (ax >= (1 << 15) || ay >= (1 << 15))) begin
                 x <= x >>> 1;
                 y <= y >>> 1;
                 sh <= sh + 1'd1;
@@ -52,7 +55,7 @@ module hdz_cordic (
             end
             3: begin
                 angle <= z;
-                mag <= {8'd0, x} << sh;
+                mag <= $unsigned({{(48 - W){1'b0}}, x}) << sh;
                 done <= 1;
                 st <= 0;
             end
