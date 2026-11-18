@@ -121,18 +121,12 @@ module hdz_front #(
     wire [15:0] ya;
     ce_ring #(.WIDTH(16), .DEPTH(1024), .ABITS(10)) dly_y (.clk(clk), .ce(y_v), .wdata({b_i, b_q}), .rdata(ya));
     wire signed [7:0] a_i = ya[15:8], a_q = ya[7:0];
-    // two in logic and one on a MULT18 (10-bit operands): the DSP macros that take the resampler's 9x9s have no
-    // room for more
-    function signed [17:0] mul8x9(input signed [7:0] x, input signed [8:0] y);
-        integer b;
-        begin
-            mul8x9 = -($signed({{9{y[8]}}, y}) <<< 7) * x[7];
-            for (b = 0; b < 7; b = b + 1) if (x[b]) mul8x9 = mul8x9 + ($signed({{9{y[8]}}, y}) <<< b);
-        end
-    endfunction
+    // on MULT18s: the DSP macros that take the resampler's 9x9s have no room for more
     wire signed [9:0] cd_nb = -b_q, cd_s = a_i + a_q;
     wire signed [8:0] cd_ab = b_i - b_q, cd_aq = a_q - a_i;
-    wire signed [17:0] ck1 = mul8x9(a_i, cd_ab), ck2 = mul8x9(b_i, cd_aq);
+    wire signed [35:0] ck1, ck2;
+    mul18 m_ck1 (.a(a_i), .b(cd_ab), .p(ck1));
+    mul18 m_ck2 (.a(b_i), .b(cd_aq), .p(ck2));
     wire signed [19:0] ck3 = cd_nb * cd_s;
     reg c1_v = 0;
     reg [19:0] c1_n = 0;
@@ -230,7 +224,10 @@ module hdz_front #(
     reg [15:0] cz = 0;
     reg st_pend = 0;
     reg [31:0] st_new = 0;
-    wire [39:0] ax = cnx[39] ? -cnx : cnx, ay = cny[39] ? -cny : cny;
+    // |v| >= 2^15: v's bits from 15 up don't all match, or v is -2^15
+    function big15(input signed [39:0] v);
+        big15 = !(&v[39:15] || ~|v[39:15]) || (&v[39:15] && v[14:0] == 0);
+    endfunction
     always @(posedge clk) begin
         case (cst)
             0: if (st_go) begin
@@ -238,7 +235,7 @@ module hdz_front #(
                 cny <= cfo_q;
                 cst <= 1;
             end
-            1: if (ax >= 40'd32768 || ay >= 40'd32768) begin
+            1: if (big15(cnx) || big15(cny)) begin
                 cnx <= cnx >>> 1;
                 cny <= cny >>> 1;
             end else begin

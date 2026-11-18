@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import hdz_front as m  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RTL = ["fpga/rtl/hdz_front.v", "fpga/rtl/hdz_fft.v", "fpga/rtl/hdz_r22.v", "fpga/rtl/ce_ring.v"]
+RTL = ["fpga/rtl/hdz_front.v", "fpga/rtl/hdz_fft.v", "fpga/rtl/hdz_r22.v", "fpga/rtl/ce_ring.v", "fpga/rtl/mul18.v"]
 TABLES = ["hdz_resample.hex", "hdz_nco.hex", "hdz_gain_c5narrow.hex", "hdz_tw1024.hex", "hdz_tw256.hex",
           "hdz_tw64.hex", "hdz_tw16.hex"]
 

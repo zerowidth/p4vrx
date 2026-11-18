@@ -144,11 +144,12 @@ module hdz_sb_in (
     wire signed [27:0] u3 = v[5] ? y_re * pdc : y_im * y_im;
     wire signed [27:0] c3 = u2, c5 = u3;
     reg have_prev = 0, coherent = 0;
-    reg signed [39:0] a_re = 0, a_im = 0;
-    reg [39:0] a_ex = 0, ex_prev = 0;
-    wire signed [39:0] t_re = (y_first ? 40'sd0 : a_re) + (active ? c1 - c3 : 28'sd0);
-    wire signed [39:0] t_im = (y_first ? 40'sd0 : a_im) + (active ? c1 + c2 : 28'sd0);
-    wire signed [39:0] t_ex = (y_first ? 40'sd0 : $signed(a_ex)) + (active ? c4 + c5 : 28'sd0);
+    // 878 bins of products under 2^25: 36 bits hold the sums
+    reg signed [35:0] a_re = 0, a_im = 0;
+    reg [35:0] a_ex = 0, ex_prev = 0;
+    wire signed [35:0] t_re = (y_first ? 36'sd0 : a_re) + (active ? c1 - c3 : 28'sd0);
+    wire signed [35:0] t_im = (y_first ? 36'sd0 : a_im) + (active ? c1 + c2 : 28'sd0);
+    wire signed [35:0] t_ex = (y_first ? 36'sd0 : $signed(a_ex)) + (active ? c4 + c5 : 28'sd0);
     always @(posedge clk) begin
         done <= 0;
         if (v[5]) begin
