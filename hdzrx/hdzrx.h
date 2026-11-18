@@ -66,6 +66,8 @@ typedef struct {
     /* 1: each frame takes its pilot offset, trim and noisy bins from the frame before (the first frame its own), as a
      * streaming receiver would; for stage B in the Nano. */
     int causal;
+    /* 1: hz_receive_symbols runs stage B as the Nano would, symbol by symbol (docs/hdzero-fpga.md). */
+    int stream;
 } hz_opts;
 
 enum { HZ_T_LOAD, HZ_T_RESAMPLE, HZ_T_SYNC, HZ_T_WHOLE_BIN, HZ_T_RUNS, HZ_T_EQUALIZE, HZ_T_STREAM, HZ_T_CODEC, HZ_T_N };

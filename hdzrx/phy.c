@@ -391,6 +391,8 @@ static float interp(int k, const float *fp)
 
 /* Channel from a training run without the T table: walk outward from each continual pilot, keeping the sign that
  * keeps the phase continuous (hdzrx's channel_from_training). */
+static void sign_walk(const hz_cf *Z, hz_cf *H);
+
 static void channel_from_training(hz_cf *const *T, int nt, hz_cf *H)
 {
     hz_cf *Z = W->z;
@@ -409,7 +411,15 @@ static void channel_from_training(hz_cf *const *T, int nt, hz_cf *H)
         linfit(ph, &a, &b);
         for (int k = 0; k < HZ_N; ++k) Z[k] += T[t][k] * expj(-(ma + a + b * (k - 512)));
     }
-    for (int k = 0; k < HZ_N; ++k) Z[k] /= nt, H[k] = 1;
+    for (int k = 0; k < HZ_N; ++k) Z[k] /= nt;
+    sign_walk(Z, H);
+}
+
+/* H from a training average Z, T being real BPSK: each bin's sign chosen to keep the phase continuous, walking out
+ * from the continual pilots (known values). */
+static void sign_walk(const hz_cf *Z, hz_cf *H)
+{
+    for (int k = 0; k < HZ_N; ++k) H[k] = 1;
     for (int p = 0; p < NCONT; ++p) H[CONT[p] + 512] = Z[CONT[p] + 512] * CONT_VALUE[p];
     for (int i = 0; i < NCONT; ++i) {
         int p = CONT[i];
@@ -812,6 +822,165 @@ static int back_end(rx_t *rp, const hz_opts *o, hz_info *info, hz_frame_cb cb, v
     return frames;
 }
 
+/* Stage B as the Nano would run it (docs/hdzero-fpga.md), one symbol at a time with nothing from later symbols:
+ * training runs by the coherence of neighbouring symbols, the channel from each run's symbols turned onto the
+ * first one's phase, per-symbol pilot equalisation, a per-bin LMS tracker carried from frame to frame, the scattered-
+ * pilot offset from the first frame and then predicted, and every non-training symbol's slots out. Frames are put
+ * together here the way the P4 would: the data symbols after a run, then the X two symbols before the next run;
+ * the first frame only seeds the offset and the tracker. */
+static int stream_back_end(rx_t *rp, const hz_opts *o, hz_info *info, hz_frame_cb cb, void *ctx)
+{
+    whole_bin_cfo(rp);
+    info->cfo_hz = rp->cfo;
+    int nsym = rp->words ? rp->nsym_words : (rp->L - rp->start) / HZ_SYM - 1;
+    info->nsym = nsym;
+    const hz_mode *m = o->mode ? hz_mode_by_name(o->mode) : &hz_modes[0];
+    const int nd = m->ndata;
+    hz_cf *X = malloc(HZ_N * sizeof(hz_cf)), *P = malloc(HZ_N * sizeof(hz_cf)), *Z = malloc(HZ_N * sizeof(hz_cf));
+    hz_cf *H = malloc(HZ_N * sizeof(hz_cf)), *wt = malloc(HZ_N * sizeof(hz_cf)), *E = malloc(HZ_N * sizeof(hz_cf));
+    /* each symbol's slots, kept for frame assembly: its slot bytes, how many, special or not */
+    uint8_t *sym_slots = malloc((size_t)nsym * MAX_PTS);
+    int16_t *sym_n = calloc(nsym, sizeof(int16_t));
+    uint8_t *kind = calloc(nsym, 1); /* 0 none, 1 data, 2 special, 3 training */
+    int *run_start = malloc(HZ_MAX_RUNS * 4 * sizeof(int)), nrun = 0;
+    hz_cf *pts = W->pts;
+    int16_t *bins = W->bins;
+    for (int k = 0; k < HZ_N; ++k) wt[k] = 1;
+    int run = 0, have_h = 0, frame_b = -1, o0 = -1, o0_b = -1, frames = 0, emitted = 0;
+    double score[4] = {0};
+    float phi = 0;
+    int ret = -1;
+    if (!X || !P || !Z || !H || !wt || !E || !sym_slots || !sym_n || !kind || !run_start) goto out;
+    for (int t = 0; t < nsym; ++t) {
+        symbol(rp, t, X);
+        int hi = 0;
+        hz_cf num = 0;
+        if (t) {
+            float ex = 0, ep = 0;
+            for (int b = -444; b <= 444; ++b)
+                if (is_active(b)) {
+                    num += X[b + 512] * conjf(P[b + 512]);
+                    ex += crealf(X[b + 512] * conjf(X[b + 512]));
+                    ep += crealf(P[b + 512] * conjf(P[b + 512]));
+                }
+            hi = crealf(num * conjf(num)) > 0.36f * ex * ep;
+        }
+        if (hi) {
+            if (run == 0) {
+                memcpy(Z, P, HZ_N * sizeof(hz_cf));
+                phi = 0;
+                if (t >= 1) kind[t - 1] = 3;
+                if (nrun < HZ_MAX_RUNS * 4) run_start[nrun++] = t - 1;
+            }
+            phi += atan2f(cimagf(num), crealf(num));
+            hz_cf r = expj(-phi);
+            for (int k = 0; k < HZ_N; ++k) Z[k] += X[k] * r;
+            ++run;
+            kind[t] = 3;
+        } else {
+            if (run >= 10) {
+                /* the run is over: this is the frame's first data symbol */
+                for (int k = 0; k < HZ_N; ++k) Z[k] /= run + 1;
+                sign_walk(Z, H);
+                have_h = 1;
+                if (o0_b >= 0) o0 = pymod(o0 - 8 * (t - o0_b), 32), o0_b = t;
+                frame_b = t;
+            } else if (run > 0) {
+                /* a short run was data after all */
+                for (int u = t - run - 1; u < t; ++u)
+                    if (u >= 0 && kind[u] == 3) kind[u] = 0;
+                --nrun;
+            }
+            run = 0;
+        }
+        if (!hi && have_h) {
+            int j = frame_b >= 0 ? t - frame_b : -1;
+            equalize(X, H, E);
+            if (o0 < 0 && j >= 0 && j < nd) {
+                /* the first frame: the scattered-pilot classes' boost, to find the offset */
+                double cm[4] = {0};
+                int cn[4] = {0};
+                for (int b = -300; b < 300; ++b) {
+                    if (is_cont(b) || record_excluded(b)) continue;
+                    int c = pymod(b, 32);
+                    if (c % 8 != 4) continue;
+                    cm[c / 8] += cabsf(E[b + 512]);
+                    cn[c / 8]++;
+                }
+                for (int c = 0; c < 4; ++c) cm[c] /= cn[c];
+                for (int c0 = 0; c0 < 4; ++c0) {
+                    int c = pymod(4 + 8 * c0 - 8 * j, 32) / 8;
+                    score[c0] += cm[c] - (cm[0] + cm[1] + cm[2] + cm[3] - cm[c]) / 3;
+                }
+                if (j == nd - 1) {
+                    int best = 0;
+                    for (int c = 1; c < 4; ++c)
+                        if (score[c] > score[best]) best = c;
+                    o0 = 4 + 8 * best, o0_b = frame_b;
+                }
+            }
+            if (o0 >= 0 && o0_b >= 0) {
+                int off = pymod(o0 - 8 * (t - o0_b), 32);
+                track_bins(&E, &off, 1, 1, wt, 0.05f);
+                int n = points(E, off, 1, pts, bins);
+                kind[t] = is_special(pts, n) ? 2 : 1;
+                for (int i = 0; i < n; ++i) sym_slots[(size_t)t * MAX_PTS + i] = slot_bits(pts[i], i);
+                sym_n[t] = (int16_t)n;
+                ++emitted;
+            }
+        }
+        memcpy(P, X, HZ_N * sizeof(hz_cf));
+    }
+    info->nruns = nrun < HZ_MAX_RUNS ? nrun : HZ_MAX_RUNS;
+    for (int i = 0; i < info->nruns; ++i) info->runs[i][0] = run_start[i], info->runs[i][1] = run_start[i];
+    /* frames: after run i's data, up to X = 2 before run i + 1 */
+    for (int i = 0; i + 1 < nrun && frames < (o->max_frames > 0 ? o->max_frames : 99); ++i) {
+        int a = run_start[i], xi = run_start[i + 1] - 2, b = a;
+        while (b < nsym && kind[b] == 3) ++b;
+        if (b + nd > nsym || xi < b) continue;
+        int ok = 1;
+        for (int u = b; u < b + nd && ok; ++u) ok = sym_n[u] > 0;
+        if (!ok || !sym_n[xi]) continue;
+        size_t total = 0;
+        hz_frame f = {.index = frames, .mode = m, .width = 16 * m->cols, .height = 8 * m->rows, .o0 = -1};
+        uint8_t *slots = malloc((size_t)(nd + 1) * MAX_PTS);
+        int16_t *Y = malloc((size_t)f.width * f.height * 2), *Cb = malloc((size_t)f.width / 2 * f.height * 2);
+        int16_t *Cr = malloc((size_t)f.width / 2 * f.height * 2);
+        uint8_t *missing = malloc(m->rows * m->cols);
+        for (int u = b; u < b + nd; ++u) {
+            if (kind[u] == 2) {
+                if (f.nspecials < 32) f.specials[f.nspecials++] = u - b;
+                continue;
+            }
+            memcpy(slots + total, sym_slots + (size_t)u * MAX_PTS, sym_n[u]);
+            total += sym_n[u];
+        }
+        memcpy(slots + total, sym_slots + (size_t)xi * MAX_PTS, sym_n[xi]);
+        total += sym_n[xi];
+        /* 0/180 degrees: descrambled HP bits of a picture are mostly zero */
+        long zeros = 0;
+        for (size_t s2 = 0; s2 < total; ++s2) zeros += !(slots[s2] & 1) + !(slots[s2] & 2);
+        f.hp_zero_fraction = (float)zeros / (2.0f * total);
+        if (f.hp_zero_fraction < 0.5f)
+            for (size_t s2 = 0; s2 < total; ++s2) slots[s2] ^= 3, f.rot = 2;
+        char name[32];
+        snprintf(name, sizeof name, "f%d.slots", frames);
+        dump(rp, name, slots, total);
+        f.slots = slots, f.nslots = (int)total;
+        f.nmissing = hz_decode_picture(m, slots, (int)total, 0, Y, Cb, Cr, missing);
+        f.y = Y, f.cb = Cb, f.cr = Cr, f.missing = missing;
+        if (cb) cb(ctx, &f);
+        free(slots), free(Y), free(Cb), free(Cr), free(missing);
+        ++frames;
+    }
+    info->frames = frames;
+    ret = frames;
+out:
+    free(X), free(P), free(Z), free(H), free(wt), free(E), free(sym_slots), free(sym_n), free(kind), free(run_start);
+    (void)emitted;
+    return ret;
+}
+
 static rx_t *begin(const hz_opts *o, hz_info *info)
 {
     W = o->alloc_fast ? o->alloc_fast(sizeof *W) : NULL;
@@ -907,7 +1076,7 @@ int hz_receive_symbols(uint16_t *w, size_t n, const hz_opts *o, hz_info *info, h
     rp->sym_off = off;
     rp->nsym_words = hz_symbol_run(w, n, off, max, &first);
     info->start = first;
-    int frames = back_end(rp, o, info, cb, ctx, 0);
+    int frames = o->stream ? stream_back_end(rp, o, info, cb, ctx) : back_end(rp, o, info, cb, ctx, 0);
     free(off);
     end(rp);
     return frames;
