@@ -2335,7 +2335,13 @@ static void autostart_task(void *arg)
         if (nvs_get_str(nvs, "channel", saved, &len) != ESP_OK) saved[0] = '\0';
         nvs_close(nvs);
     }
-    if (!selftest_run()) {
+    /* From cold the Nano loads its bitstream and the C5 boots after the P4 is up: give them a few seconds. */
+    bool ok = selftest_run();
+    for (int k = 0; k < 5 && !ok; ++k) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        ok = selftest_run();
+    }
+    if (!ok) {
         say("self-check failed, not decoding; selftest runs it again\n");
     } else if (saved[0]) {
         strlcpy(s_channel, saved, sizeof s_channel);
