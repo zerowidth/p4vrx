@@ -96,8 +96,15 @@ module hdz_r22 #(
             reg [31:0] w = 0;
             always @(posedge clk) w <= rom[ce ? expo(e_next) : expo(e_now)];
             wire signed [15:0] w_re = w[15:0], w_im = w[31:16];
-            wire signed [34:0] m_re = o2_re * w_re - o2_im * w_im + (35'sd1 <<< 14);
-            wire signed [34:0] m_im = o2_re * w_im + o2_im * w_re + (35'sd1 <<< 14);
+            // three products, the DSP sites being short: c(a + b) - b(c + d), c(a + b) + a(d - c), with a + b
+            // halved into 18 bits and its low bit added back
+            wire signed [18:0] ab = o2_re + o2_im;
+            wire signed [17:0] ab_h = ab[18:1];
+            wire signed [16:0] cd = w_re + w_im, dc = w_im - w_re;
+            wire signed [34:0] k1 = ((w_re * ab_h) <<< 1) + (ab[0] ? w_re : 16'sd0);
+            wire signed [34:0] k2 = o2_re * dc, k3 = o2_im * cd;
+            wire signed [34:0] m_re = k1 - k3 + (35'sd1 <<< 14);
+            wire signed [34:0] m_im = k1 + k2 + (35'sd1 <<< 14);
             always @(posedge clk) if (ce) begin
                 out_re <= m_re >>> 15;
                 out_im <= m_im >>> 15;

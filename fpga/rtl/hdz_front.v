@@ -65,7 +65,8 @@ module hdz_front #(
     end
 
     // ---- Resample 40 -> 27 MS/s: output m from xd[i0-3 .. i0+4], i0 = floor(40m/27), phase (40m) mod 27
-    reg [71:0] coef [0:26];
+    (* syn_ramstyle = "block_ram" *) reg [71:0] coef [0:26];
+    reg [71:0] coef_q = 0;    // the emitted phase's taps, read as the emit is decided
     initial $readmemh("fpga/rtl/hdz_resample.hex", coef);
     reg signed [8:0] sr_i [0:7], sr_q [0:7];
     integer k;
@@ -76,7 +77,7 @@ module hdz_front #(
     reg [19:0] xi_n = 0;      // index of the next xd sample
     reg [19:0] next_i0 = 0;
     wire [19:0] ni4 = next_i0 + 3'd4;
-    reg [4:0] ph = 0, emit_ph = 0;
+    reg [4:0] ph = 0;
     reg emit = 0;
     always @(posedge clk) begin
         emit <= 0;
@@ -87,7 +88,7 @@ module hdz_front #(
             xi_n <= xi_n + 1;
             if (xi_n == ni4) begin
                 emit <= 1;
-                emit_ph <= ph;
+                coef_q <= coef[ph];
                 if (ph + 13 < 27) begin next_i0 <= next_i0 + 1; ph <= ph + 13; end
                 else begin next_i0 <= next_i0 + 2; ph <= ph - 14; end
             end
@@ -99,8 +100,8 @@ module hdz_front #(
         acc_i = 0;
         acc_q = 0;
         for (k = 0; k < 8; k = k + 1) begin
-            acc_i = acc_i + $signed(coef[emit_ph][9 * k +: 9]) * sr_i[7 - k];
-            acc_q = acc_q + $signed(coef[emit_ph][9 * k +: 9]) * sr_q[7 - k];
+            acc_i = acc_i + $signed(coef_q[9 * k +: 9]) * sr_i[7 - k];
+            acc_q = acc_q + $signed(coef_q[9 * k +: 9]) * sr_q[7 - k];
         end
     end
     reg y_v = 0;
@@ -127,12 +128,9 @@ module hdz_front #(
     wire [15:0] ya;
     ce_ring #(.WIDTH(16), .DEPTH(1024), .ABITS(10)) dly_y (.clk(clk), .ce(y_v), .wdata({b_i, b_q}), .rdata(ya));
     wire signed [7:0] a_i = ya[15:8], a_q = ya[7:0];
-    // on MULT18s: the DSP macros that take the resampler's 9x9s have no room for more
     wire signed [9:0] cd_nb = -b_q, cd_s = a_i + a_q;
     wire signed [8:0] cd_ab = b_i - b_q, cd_aq = a_q - a_i;
-    wire signed [35:0] ck1, ck2;
-    mul18 m_ck1 (.a(a_i), .b(cd_ab), .p(ck1));
-    mul18 m_ck2 (.a(b_i), .b(cd_aq), .p(ck2));
+    wire signed [16:0] ck1 = a_i * cd_ab, ck2 = b_i * cd_aq;
     wire signed [19:0] ck3 = cd_nb * cd_s;
     reg c1_v = 0;
     reg [19:0] c1_n = 0;
