@@ -3,6 +3,7 @@
  *     hdzrx_host PREFIX OUTDIR [--window N] [--frames N] [--dump all|none|name,name] [--no-conceal]
  *         [--mode NAME] [--ref-runs] [--no-gap] [--force] [--causal 1|2] [--stream 1|2]
  *         [--words FILE: the Nano's symbol stream, as models/hdz_front.py writes it, instead of the capture]
+ *         [--slots FILE: the Nano's stage B stream (fpga/rtl/hdz_sb.v) as the P4 captures it, instead of the capture]
  *
  * Takes the first N samples (default 1,400,000, what the P4 decodes) after the capture's unsettled ones. */
 #include <stdio.h>
@@ -86,6 +87,7 @@ int main(int argc, char **argv)
     s_out = argv[2];
     size_t window = 1400000;
     hz_opts o = {.dump = dump, .want = want, .now_us = now_us};
+    int slots = 0;
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--window") && i + 1 < argc) window = strtoul(argv[++i], 0, 10);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) o.max_frames = atoi(argv[++i]);
@@ -98,6 +100,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--causal") && i + 1 < argc) o.causal = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--stream") && i + 1 < argc) o.stream = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--words") && i + 1 < argc) s_words = argv[++i];
+        else if (!strcmp(argv[i], "--slots") && i + 1 < argc) s_words = argv[++i], slots = 1;
     }
     char path[1024];
     snprintf(path, sizeof path, "%s.json", argv[1]);
@@ -135,7 +138,8 @@ int main(int argc, char **argv)
         uint16_t *words = malloc(nw * 2);
         nw = fread(words, 2, nw, wf);
         fclose(wf);
-        frames = hz_receive_symbols(words, nw, &o, &info, on_frame, NULL);
+        frames = slots ? hz_receive_slots(words, nw, &o, &info, on_frame, NULL)
+                       : hz_receive_symbols(words, nw, &o, &info, on_frame, NULL);
     } else {
         frames = hz_receive(raw, n, fs, &o, &info, on_frame, NULL);
     }

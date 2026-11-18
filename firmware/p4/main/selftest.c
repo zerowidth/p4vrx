@@ -110,6 +110,7 @@ static bool walk(uint16_t pattern)
 #define REG_ID 0x00
 #define REG_TAKEN 0x04
 #define REG_CONTROL 0x08
+#define REG_CONTROL2 0x2a
 #define CONTROL_PATTERN 1
 #define CONTROL_OWN_CLOCK 2
 
@@ -419,6 +420,13 @@ bool nano_control(uint8_t control)
 {
     if (!s_nano) check_nano();
     return nano_write(REG_CONTROL, &control, 1);
+}
+
+bool nano_slots(bool on)
+{
+    if (!s_nano) check_nano();
+    uint8_t v = on;
+    return nano_write(REG_CONTROL2, &v, 1);
 }
 
 /* nano read <reg> [n] | nano write <reg> <byte>...: the Nano's registers, in hex. */

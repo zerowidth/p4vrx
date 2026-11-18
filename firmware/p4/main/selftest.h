@@ -23,6 +23,8 @@ void nano_command(int argc, char **argv);
 /* With NANO_RAW40 or NANO_HDZ: a 14-bit count instead, one a 40 MHz clock (build 5 on). */
 #define NANO_COUNT 128
 bool nano_control(uint8_t control);
+/* hdz_top's stage B slots on the bus (build 8 on), in place of whatever control picks. */
+bool nano_slots(bool on);
 /* fm_top's mean CORDIC magnitude over the last 32768 samples. */
 bool nano_magnitude(int *magnitude);
 /* Whether the Nano's bitstream has the FM demod (build 2 or later). */

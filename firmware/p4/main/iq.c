@@ -830,12 +830,14 @@ static size_t undouble(uint16_t *w, size_t n, bool spectra, size_t *doubled)
     return k;
 }
 
-bool iq_grab(int n, bool wide, bool hold, bool spectra)
+bool iq_grab(int n, bool wide, bool hold, int data)
 {
     if (n <= 0 || n > MAX_SAMPLES) n = CAPTURE_SAMPLES;
     int feat = nano_features();
-    if (nano_build() < 3 || (spectra && !(feat & NANO_HAS_HDZ))) {
-        say(spectra ? "err grab spectra needs the Nano's hdz_top\n" : "err grab needs the Nano's fm_top build 3 or later\n");
+    bool spectra = data == IQ_SPECTRA, slots = data == IQ_SLOTS;
+    if (nano_build() < 3 || (spectra && !(feat & NANO_HAS_HDZ)) || (slots && (!(feat & NANO_HAS_HDZ) || nano_build() < 8))) {
+        say(spectra ? "err grab spectra needs the Nano's hdz_top\n" : slots ? "err grab slots needs the Nano's hdz_top build 8 or later\n"
+                    : "err grab needs the Nano's fm_top build 3 or later\n");
         return false;
     }
     if (!prepare()) return false;
@@ -845,7 +847,8 @@ bool iq_grab(int n, bool wide, bool hold, bool spectra)
     bool was = decode_rx_pause();
     int every = s_every;
     bool count = s_grab_count;
-    nano_control((spectra ? NANO_HDZ : NANO_RAW40) | (count ? NANO_COUNT : 0));
+    nano_control(slots ? 0 : (spectra ? NANO_HDZ : NANO_RAW40) | (count ? NANO_COUNT : 0));
+    if (slots) nano_slots(true);
     s_grab_count = false;
     s_every = 2;
     bus_enable(true);
@@ -859,11 +862,12 @@ bool iq_grab(int n, bool wide, bool hold, bool spectra)
     for (int k = 0; !restored && k < 3; ++k) restored = c5_request("11p 1", back, sizeof back, 300);
     if (!restored) say("iq grab: C5 kept its wide filter (%s)\n", back);
     s_every = every;
+    if (slots) nano_slots(false);
     nano_control(0);
     size_t doubled = 0;
     bool keep = s_grab_raw;
     s_grab_raw = false;
-    if (err == ESP_OK && !count && !keep && nano_build() >= 6) {
+    if (err == ESP_OK && !count && !keep && !slots && nano_build() >= 6) {
         n = (int)undouble(s_psram, (size_t)n, spectra, &doubled);
         s_len = n;
     }
@@ -874,9 +878,9 @@ bool iq_grab(int n, bool wide, bool hold, bool spectra)
     unsigned mhz;
     const char *ch = iq_channel(&mhz);
     if (err != ESP_OK) say("err grab: %s\n", esp_err_to_name(err));
-    else say("ok grab samples=%d rate=40000000 ch=%s mhz=%u gain=%d hdzero=%d score=%.2f filter=%s%s%s crc=%08lx doubled=%u%s%s paused_ms=%lld\n", n,
-             ch, mhz, decode_gain(), hdz, (double)score, wide ? "wide" : "narrow", wide ? " c5=" : "", wide ? reply : "",
-             (unsigned long)crc, (unsigned)doubled, s_held ? " held=1" : "", spectra ? " data=spectra" : "", (esp_timer_get_time() - t0) / 1000);
+    else say("ok grab samples=%d rate=%d ch=%s mhz=%u gain=%d hdzero=%d score=%.2f filter=%s%s%s crc=%08lx doubled=%u%s%s paused_ms=%lld\n", n,
+             slots ? 13333333 : 40000000, ch, mhz, decode_gain(), hdz, (double)score, wide ? "wide" : "narrow", wide ? " c5=" : "", wide ? reply : "",
+             (unsigned long)crc, (unsigned)doubled, s_held ? " held=1" : "", spectra ? " data=spectra" : slots ? " data=slots" : "", (esp_timer_get_time() - t0) / 1000);
     return err == ESP_OK;
 }
 
@@ -899,18 +903,20 @@ void iq_command(int argc, char **argv)
     const char *sub = argc > 1 ? argv[1] : "";
     /* The decoder owns the one PARLIO RX unit while it runs. */
     if (strcmp(sub, "grab") == 0) {
-        bool wide = false, hold = false, spectra = false;
+        bool wide = false, hold = false;
+        int data = IQ_RAW;
         for (int k = 3; k < argc; ++k) {
             if (strcmp(argv[k], "wide") == 0) wide = true;
             else if (strcmp(argv[k], "hold") == 0) hold = true;
-            else if (strcmp(argv[k], "spectra") == 0) spectra = true;
+            else if (strcmp(argv[k], "spectra") == 0) data = IQ_SPECTRA;
+            else if (strcmp(argv[k], "slots") == 0) data = IQ_SLOTS;
             else if (strcmp(argv[k], "neg") == 0) s_grab_edge = PARLIO_SAMPLE_EDGE_NEG;
             else if (strcmp(argv[k], "count") == 0) s_grab_count = true;
             else if (strcmp(argv[k], "raw") == 0) s_grab_raw = true;
             else if (strcmp(argv[k], "pos") == 0) s_grab_edge = PARLIO_SAMPLE_EDGE_POS;
             else if (atoi(argv[k]) > 0) s_wide_settle_ms = atoi(argv[k]);
         }
-        iq_grab(argc > 2 ? atoi(argv[2]) : 0, wide, hold, spectra);
+        iq_grab(argc > 2 ? atoi(argv[2]) : 0, wide, hold, data);
         return;
     }
     if (strcmp(sub, "resume") == 0) {

@@ -1,0 +1,128 @@
+/* The Nano's stage B stream (fpga/rtl/hdz_sb.v): slots and per-symbol headers on the bus, assembled into frames
+ * as models/hdz_stageb.py's assemble() does, then decoded. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hdzrx.h"
+
+#define MAX_SLOTS 824
+
+/* A captured word to the Nano's 14 lanes: the P4 stores D6..D0 in bits 7..1 and D13..D7 in bits 15..9. */
+static unsigned lanes14(uint16_t w)
+{
+    return ((w >> 1) & 0x7f) | (((w >> 9) & 0x7f) << 7);
+}
+
+int hz_slot_symbols(const uint16_t *w, size_t n, hz_slot_sym *sym, int max, uint8_t *slots, size_t cap, size_t *used)
+{
+    int ns = 0;
+    size_t at = 0, start = 0;
+    unsigned t = 0;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned d = lanes14(w[i]), kind = d >> 12, v = d & 0xfff;
+        if (kind == 1) {
+            if (at + 3 <= cap) {
+                slots[at] = v & 15, slots[at + 1] = v >> 4 & 15, slots[at + 2] = v >> 8;
+                at += 3;
+            }
+        } else if (kind == 2) {
+            t = v;
+        } else if (kind == 3) {
+            /* the last slot word holds n_last slots (3: full; 0: there were none) */
+            int n_last = v >> 1 & 3;
+            if (n_last && n_last < 3 && at >= 3) at -= 3 - n_last;
+            if (ns < max) {
+                hz_slot_sym *s = &sym[ns++];
+                s->t = t;
+                s->train = v >> 11 & 1;
+                s->data = v >> 10 & 1;
+                s->frame = v >> 9 & 1;
+                s->special = v >> 8 & 1;
+                s->off = v >> 3 & 31;
+                s->slot0 = start;
+                s->nslots = (int)(at - start);
+            }
+            start = at;
+        }
+    }
+    *used = at;
+    return ns;
+}
+
+int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *info, hz_frame_cb cb, void *ctx)
+{
+    memset(info, 0, sizeof *info);
+    int max = (int)(n / 2) + 1;
+    hz_slot_sym *sym = malloc((size_t)max * sizeof *sym);
+    size_t cap = n * 3;
+    uint8_t *all = o->alloc ? o->alloc(cap) : malloc(cap);
+    int *runs = malloc((size_t)max * sizeof *runs);
+    if (!sym || !all || !runs) {
+        free(sym), free(runs);
+        if (o->release) o->release(all); else free(all);
+        return -1;
+    }
+    size_t used;
+    int ns = hz_slot_symbols(w, n, sym, max, all, cap, &used);
+    info->nsym = ns;
+    /* A run starts the symbol before its first coherent one; the stream marks only the coherent ones. */
+    int nrun = 0;
+    for (int k = 1; k < ns; ++k)
+        if (sym[k].train && !sym[k - 1].train) runs[nrun++] = k - 1;
+    info->nruns = nrun < HZ_MAX_RUNS ? nrun : HZ_MAX_RUNS;
+    for (int i = 0; i < info->nruns; ++i) info->runs[i][0] = info->runs[i][1] = runs[i];
+    int frames = 0;
+    for (int i = 0; i + 1 < nrun && frames < (o->max_frames > 0 ? o->max_frames : 99); ++i) {
+        int a = runs[i], b = a + 1;
+        while (b < ns && sym[b].train) ++b;
+        const hz_mode *m = o->mode ? hz_mode_by_name(o->mode) : hz_mode_detect(b - a, runs[i + 1] - a);
+        int nd = m->ndata, xi = runs[i + 1] - 2;
+        if (b + nd > ns || xi < b) continue;
+        /* symbols lost on the way would put the wrong ones in */
+        int ok = 1;
+        for (int u = b; u <= xi && ok; ++u) ok = ((sym[u].t - sym[b].t) & 0xfff) == (unsigned)(u - b);
+        for (int u = b; u < b + nd && ok; ++u) ok = sym[u].data && sym[u].nslots > 0;
+        if (!ok || !sym[xi].data) continue;
+        hz_frame f = {.index = frames, .mode = m, .width = 16 * m->cols, .height = 8 * m->rows, .o0 = -1};
+        size_t total = 0;
+        uint8_t *slots = malloc((size_t)(nd + 1) * MAX_SLOTS);
+        int16_t *Y = malloc((size_t)f.width * f.height * 2), *Cb = malloc((size_t)f.width / 2 * f.height * 2);
+        int16_t *Cr = malloc((size_t)f.width / 2 * f.height * 2);
+        uint8_t *missing = malloc((size_t)m->rows * m->cols);
+        if (!slots || !Y || !Cb || !Cr || !missing) {
+            free(slots), free(Y), free(Cb), free(Cr), free(missing);
+            frames = -1;
+            break;
+        }
+        for (int u = b; u < b + nd; ++u) {
+            if (sym[u].special) {
+                if (f.nspecials < 32) f.specials[f.nspecials++] = u - b;
+                continue;
+            }
+            memcpy(slots + total, all + sym[u].slot0, (size_t)sym[u].nslots);
+            total += (size_t)sym[u].nslots;
+        }
+        memcpy(slots + total, all + sym[xi].slot0, (size_t)sym[xi].nslots);
+        total += (size_t)sym[xi].nslots;
+        /* 0/180 degrees: descrambled HP bits of a picture are mostly zero */
+        long zeros = 0;
+        for (size_t s = 0; s < total; ++s) zeros += !(slots[s] & 1) + !(slots[s] & 2);
+        f.hp_zero_fraction = (float)zeros / (2.0f * (float)total);
+        if (f.hp_zero_fraction < 0.5f)
+            for (size_t s = 0; s < total; ++s) slots[s] ^= 3, f.rot = 2;
+        f.slots = slots, f.nslots = (int)total;
+        f.nmissing = hz_decode_picture(m, slots, (int)total, !o->no_conceal, Y, Cb, Cr, missing);
+        f.y = Y, f.cb = Cb, f.cr = Cr, f.missing = missing;
+        char name[32];
+        snprintf(name, sizeof name, "f%d.slots", frames);
+        if (o->dump && (!o->want || o->want(o->ctx, name))) o->dump(o->ctx, name, slots, total);
+        if (cb) cb(ctx, &f);
+        free(slots), free(Y), free(Cb), free(Cr), free(missing);
+        ++frames;
+    }
+    info->frames = frames;
+    free(sym), free(runs);
+    if (o->release) o->release(all); else free(all);
+    return frames;
+}

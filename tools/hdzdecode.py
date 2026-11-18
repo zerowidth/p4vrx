@@ -48,7 +48,7 @@ def decode(prefix):
 
 def build():
     """build/hdzrx_host, rebuilt when a source is newer."""
-    src = ["hdzrx/host/main.c", "hdzrx/phy.c", "hdzrx/codec.c", "hdzrx/fft.c"]
+    src = ["hdzrx/host/main.c", "hdzrx/phy.c", "hdzrx/codec.c", "hdzrx/fft.c", "hdzrx/slots.c"]
     exe = HERE / "build/hdzrx_host"
     newest = max((HERE / f).stat().st_mtime for f in src + ["hdzrx/hdzrx.h"])
     if not exe.exists() or newest > exe.stat().st_mtime:
