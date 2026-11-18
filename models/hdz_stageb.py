@@ -73,7 +73,9 @@ def times_recip(v, m):
     mm = np.where(bl >= 9, m >> np.maximum(bl - 9, 0), m << np.maximum(9 - bl, 0))
     p = np.asarray(v, np.int64) * RECIP[mm]
     sh = bl - 20
-    return np.where(sh >= 0, p >> np.maximum(sh, 0), p << np.maximum(-sh, 0))
+    r = np.where(sh >= 0, p >> np.maximum(sh, 0), p << np.maximum(-sh, 0))
+    # the RTL's result is 56 bits: wrap as it does
+    return ((r + (1 << 55)) & ((1 << 56) - 1)) - (1 << 55)
 
 
 ATAN = [int(round(np.arctan(2.0 ** -k) / (2 * np.pi) * (1 << 16))) for k in range(14)]
