@@ -16,6 +16,7 @@ Per symbol, in one pass over the bins from +444 down:
    The scattered-pilot offset comes from the first frame's boosts and is predicted after.
 
     uv run --with numpy python models/hdz_stageb.py CAPTURE_PREFIX [samples]
+    uv run --with numpy python models/hdz_stageb.py --tables [fpga/rtl]
 """
 import os
 import sys
@@ -38,6 +39,11 @@ RUN_MIN = 10
 UNIT = 2048                     # 16-QAM at unit mean power is +-1 and +-3 over sqrt(10)... levels A, 2A below
 A = round(UNIT / np.sqrt(5))    # 916
 MU_SHIFT = 4
+SAT = 1 << 23                   # Z, E, z and the taps are 24-bit registers in the RTL, saturating
+
+
+def sat(v):
+    return np.clip(v, -SAT, SAT - 1)
 
 
 def lfsr(first32, n, invert):
@@ -144,6 +150,8 @@ def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False, trace=N
             if trace is not None:
                 trace.setdefault("coh", {})[t] = (nr, ni, ex, ep)
         if trace is not None:
+            trace.setdefault("hi", {})[t] = hi
+        if trace is not None:
             trace.setdefault("x", {})[t] = (xr.copy(), xi.copy())
             trace.setdefault("vin", {})[t] = (vr.copy(), vi.copy())
         flags = {"t": t, "train": hi, "data": False, "frame_start": False, "special": 0, "slots": None}
@@ -154,7 +162,7 @@ def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False, trace=N
                     out[-1]["train"] = True
             phi = (phi + cordic(nr, ni)[0]) & 0xFFFF
             rr, ri = rot(xr, xi, -(phi >> 6))
-            Zr, Zi = Zr + rr, Zi + ri
+            Zr, Zi = sat(Zr + rr), sat(Zi + ri)
             run += 1
         else:
             if run >= RUN_MIN:
@@ -171,12 +179,13 @@ def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False, trace=N
             run = 0
             if H is not None:
                 j = t - frame_b
+                tracking = o0 >= 0            # the RTL knows the boosts' verdict only after the pass
                 er, ei = equalise(xr, xi, invr, invi)
                 if o0 < 0 and 0 <= j < nd:
                     score += boost(er, ei, j)
                     if j == nd - 1:
                         o0, o0_b = 4 + 8 * int(np.argmax(score)), frame_b
-                if o0 >= 0:
+                if tracking:
                     off = (o0 - 8 * (t - o0_b)) % 32
                     zr, zi = track(er, ei, wr, wi, off)
                     slots, special = demap(zr, zi, off)
@@ -225,7 +234,7 @@ def equalise(xr, xi, invr, invi):
     # turn by -theta, scale by 2^11 x gain / a_k: the pilots come to 2048
     rr, ri = rot(e1r, e1i, -(theta >> 6))
     g = times_recip(np.full(N, CORDIC_GAIN_Q11, np.int64), a_k) >> 17
-    return (rr * g) >> 11, (ri * g) >> 11
+    return sat((rr * g) >> 11), sat((ri * g) >> 11)
 
 
 def interp(k, xp, fp):
@@ -259,8 +268,8 @@ BOOST_K = [round((1 << 16) / int(m.sum())) for m in BOOST_SEL]
 
 def track(er, ei, wr, wi, off):
     """Per-bin normalised LMS on 16-QAM decisions, taps Q14, mu 2^-MU_SHIFT; updates the taps in place."""
-    zr = (er * wr - ei * wi) >> 14
-    zi = (er * wi + ei * wr) >> 14
+    zr = sat((er * wr - ei * wi) >> 14)
+    zi = sat((er * wi + ei * wr) >> 14)
     upd = ACTIVE & ~IS_CONT & ((B % 32) != off)
     dr, di = level(zr), level(zi)
     xr_, xi_ = dr - zr, di - zi
@@ -270,8 +279,8 @@ def track(er, ei, wr, wi, off):
     ni = xi_ * er - xr_ * ei
     gr = times_recip(nr, m) >> (28 - 14 + MU_SHIFT)
     gi = times_recip(ni, m) >> (28 - 14 + MU_SHIFT)
-    wr += np.where(upd, gr, 0)
-    wi += np.where(upd, gi, 0)
+    wr[:] = np.where(upd, sat(wr + gr), wr)
+    wi[:] = np.where(upd, sat(wi + gi), wi)
     return zr, zi
 
 
@@ -316,7 +325,33 @@ def assemble(out, nd=409):
     return frames
 
 
+def tables(out_dir):
+    """The descrambler ROM and the constants header the stage B RTL reads."""
+    with open(os.path.join(out_dir, "hdz_sb_scr.hex"), "w") as f:
+        for n in range(824):
+            f.write(f"{SCR_HP[2 * n] | SCR_HP[2 * n + 1] << 1 | SCR_LP[2 * n] << 2 | SCR_LP[2 * n + 1] << 3:x}\n")
+    gaps = np.diff(CONT)
+    with open(os.path.join(out_dir, "hdz_sb.vh"), "w") as f:
+        f.write("// Written by models/hdz_stageb.py tables(): stage B's constants.\n")
+        f.write(f"localparam signed [63:0] SLOPE_K = {SLOPE_K}, MEAN_K = {MEAN_K};\n")
+        f.write(f"localparam signed [15:0] GAIN_Q11 = {CORDIC_GAIN_Q11};\n")
+        f.write(f"localparam signed [24:0] LV_A = {A}, LV_2A = {2 * A}, LV_T = {3 * A // 2};\n")
+        for name, vals, w in (("cont_pos", CONT, 11), ("gap", gaps, 8), ("gap_k", [GAP_K[int(g)] for g in gaps], 16)):
+            f.write(f"function signed [{w}:0] {name}(input [4:0] q);\n    case (q)\n")
+            f.write("".join(f"        {k}: {name} = {int(v)};\n" for k, v in enumerate(vals)))
+            f.write(f"        default: {name} = 0;\n    endcase\nendfunction\n")
+        f.write("function cont_neg(input [4:0] q);\n    case (q)\n")
+        f.write("".join(f"        {k}: cont_neg = 1'b1;\n" for k, v in enumerate(CONT_VALUE) if v < 0))
+        f.write("        default: cont_neg = 1'b0;\n    endcase\nendfunction\n")
+        f.write("function [16:0] boost_k(input [1:0] c);\n    case (c)\n")
+        f.write("".join(f"        {c}: boost_k = {BOOST_K[c]};\n" for c in range(4)))
+        f.write("    endcase\nendfunction\n")
+
+
 def main(args):
+    if args and args[0] == "--tables":
+        tables(args[1] if len(args) > 1 else "fpga/rtl")
+        return
     prefix = args[0].removesuffix(".bin")
     samples = int(args[1]) if len(args) > 1 else 4_000_000
     i, q = F.lanes(prefix, samples)

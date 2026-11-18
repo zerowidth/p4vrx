@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def main(prefix, nsym=24):
-    i, q = F.lanes(prefix.removesuffix(".bin"), 600_000)
+    i, q = F.lanes(prefix.removesuffix(".bin"), nsym * 1564 + 200_000)
     tr = {}
     F.front(i, q, gain=F.load_gain(), trace=tr)
     st = {}

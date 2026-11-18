@@ -101,3 +101,30 @@ On the first 4M samples of each capture, every frame finds its three special sym
 | 191250 | 83, 80, 80, 79% | 80, 76, 78, 71% |
 
 It is the reference for the stage B RTL, block by block.
+
+### Stage B in RTL
+
+`fpga/rtl/hdz_sb_in.v` takes the front end's bins into two symbol buffers and sums the coherence as they arrive. `fpga/rtl/hdz_sb_pass.v` then does the rest per symbol, on the 40 MHz clock:
+
+- The training decision.
+- For a training symbol, the run's phase by CORDIC (`hdz_cordic.v`) and Z accumulated over the bins.
+- For any other symbol once H exists, a prelude and one descending pass:
+  - The prelude takes e1 at the 24 pilots through four CORDICs and fits the phase line.
+  - The pass covers bins 444 to -444, one a clock. It walks H when a run has just ended, then makes 1/H, equalises, tracks and demaps.
+- Reciprocals come from `hdz_recip.v`'s table, and constants from `hdz_sb.vh` (both written by `hdz_stageb.py --tables`).
+
+Slots go out during the pass, and the symbol's flags (training, data, frame start, special, pilot offset) after it.
+
+`models/hdz_sb_check.py` runs both blocks in iverilog, with bins arriving at 27/40 of the clock in 1,564-clock symbols. Every symbol's flags and slots are bit for bit with the model:
+
+- 191225: 1,400 symbols, 592 of them with slots.
+- 191206: 1,500 symbols, 973 with slots.
+- 191250: 1,500 symbols, 709 with slots.
+
+The pass is busy for at most 1,163 clocks a symbol.
+
+Two changes to the model came with the RTL:
+
+- Z, E, z and the taps saturate at 24 bits. Nothing in the three captures reaches that.
+- Tracking starts on the symbol after the boosts settle the pilot offset, not on that same symbol, since the RTL knows the verdict only after its pass. This changes 0.1% of slots in later frames, through the taps.
+
