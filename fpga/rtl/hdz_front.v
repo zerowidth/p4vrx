@@ -64,29 +64,29 @@ module hdz_front #(
         end
     end
 
-    // ---- Resample 40 -> 27 MS/s: output m from xd[i0-3 .. i0+4], i0 = floor(40m/27), phase (40m) mod 27
-    (* syn_ramstyle = "block_ram" *) reg [71:0] coef [0:26];
-    reg [71:0] coef_q = 0;    // the emitted phase's taps, read as the emit is decided
+    // ---- Resample 40 -> 27 MS/s: output m from xd[i0-1 .. i0+2], i0 = floor(40m/27), phase (40m) mod 27
+    reg [35:0] coef [0:26];
+    reg [35:0] coef_q = 0;    // the emitted phase's taps, read as the emit is decided
     initial $readmemh("fpga/rtl/hdz_resample.hex", coef);
-    reg signed [8:0] sr_i [0:7], sr_q [0:7];
+    reg signed [8:0] sr_i [0:3], sr_q [0:3];
     integer k;
     integer ki;
-    initial for (ki = 0; ki < 8; ki = ki + 1) begin sr_i[ki] = 0; sr_q[ki] = 0; end
+    initial for (ki = 0; ki < 4; ki = ki + 1) begin sr_i[ki] = 0; sr_q[ki] = 0; end
     integer ks;
     // sample indices in 20 bits, wrapping: compares are of differences, so 2^19 samples either way is room enough
     reg [19:0] xi_n = 0;      // index of the next xd sample
     reg [19:0] next_i0 = 0;
-    wire [19:0] ni4 = next_i0 + 3'd4;
+    wire [19:0] ni2 = next_i0 + 2'd2;
     reg [4:0] ph = 0;
     reg emit = 0;
     always @(posedge clk) begin
         emit <= 0;
         if (xd_v) begin
-            for (ks = 7; ks > 0; ks = ks - 1) begin sr_i[ks] <= sr_i[ks - 1]; sr_q[ks] <= sr_q[ks - 1]; end
+            for (ks = 3; ks > 0; ks = ks - 1) begin sr_i[ks] <= sr_i[ks - 1]; sr_q[ks] <= sr_q[ks - 1]; end
             sr_i[0] <= xd_i;
             sr_q[0] <= xd_q;
             xi_n <= xi_n + 1;
-            if (xi_n == ni4) begin
+            if (xi_n == ni2) begin
                 emit <= 1;
                 coef_q <= coef[ph];
                 if (ph + 13 < 27) begin next_i0 <= next_i0 + 1; ph <= ph + 13; end
@@ -94,14 +94,14 @@ module hdz_front #(
             end
         end
     end
-    // tap t multiplies xd[i - 7 + t], which after the shift is sr[7 - t]
+    // tap t multiplies xd[i - 3 + t], which after the shift is sr[3 - t]
     reg signed [20:0] acc_i, acc_q;
     always @(*) begin
         acc_i = 0;
         acc_q = 0;
-        for (k = 0; k < 8; k = k + 1) begin
-            acc_i = acc_i + $signed(coef_q[9 * k +: 9]) * sr_i[7 - k];
-            acc_q = acc_q + $signed(coef_q[9 * k +: 9]) * sr_q[7 - k];
+        for (k = 0; k < 4; k = k + 1) begin
+            acc_i = acc_i + $signed(coef_q[9 * k +: 9]) * sr_i[3 - k];
+            acc_q = acc_q + $signed(coef_q[9 * k +: 9]) * sr_q[3 - k];
         end
     end
     reg y_v = 0;

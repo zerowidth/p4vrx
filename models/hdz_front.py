@@ -35,7 +35,7 @@ CP = 32
 SYM = N + CP
 FFT_BACK = 8
 UP, DOWN = 27, 40
-TAPS = 8
+TAPS = 4
 COEF_BITS = 9
 DC_HALF = 1024
 BLOCK = 64
@@ -380,11 +380,11 @@ def tables(out_dir):
     h = coefficients(TAPS)
     with open(os.path.join(out_dir, "hdz_resample.hex"), "w") as f:
         for p in range(UP):
-            # one 72-bit word a phase, tap 7 in the top 9 bits
+            # one word a phase, 9 bits a tap, the last tap on top
             v = 0
             for k in range(TAPS):
                 v |= (int(h[p, k]) & 0x1FF) << (9 * k)
-            f.write(f"{v:018x}\n")
+            f.write(f"{v:0{(9 * TAPS + 3) // 4}x}\n")
     c, sn = lut()
     with open(os.path.join(out_dir, "hdz_nco.hex"), "w") as f:
         for a, b in zip(c, sn):
