@@ -8,7 +8,7 @@
 //
 // The passes take a bin every two clocks (a beat). Stages advance at the end of a beat; nine multipliers (U0-U8) each
 // serve one stage in each of the beat's two clocks, the first clock's product held, the second's taken as it is.
-// Two more (V0, V1) do the once-a-symbol products.
+// Between passes U0 and U1 do the once-a-symbol products.
 module hdz_sb_pass (
     input  wire               clk,
     input  wire               sb_done,
@@ -64,22 +64,15 @@ module hdz_sb_pass (
     function [7:0] mant(input [35:0] m, input [5:0] bl);
         mant = bl >= 9 ? m >> (bl - 9) : m << (9 - bl);
     endfunction
-    // p shifted right by sh (left if negative), saturated to 20 bits
-    function signed [19:0] shift_sat20(input signed [27:0] p, input signed [7:0] sh);
-        reg signed [27:0] r;
-        reg signed [47:0] l;
-        reg [4:0] n;
+    // p shifted right by sh (left if negative), to 44 bits; sat17 of it is p's shift saturated to 17 bits
+    function signed [43:0] shift44(input signed [26:0] p, input signed [7:0] sh);
+        reg [7:0] lsh;
         begin
-            n = sh > 27 ? 5'd27 : sh[4:0];
-            r = p >>> n;
-            l = $signed({{20{p[27]}}, p}) <<< (sh < -20 ? 5'd20 : -sh[4:0]);
-            if (sh >= 0) shift_sat20 = sat20(r);
-            else if (sh < -20 && p != 0) shift_sat20 = {p[27], {19{~p[27]}}};
-            else shift_sat20 = sat20(l);
+            lsh = -sh;
+            if (sh >= 0) shift44 = p >>> (sh > 26 ? 5'd26 : sh[4:0]);
+            else if (sh < -16) shift44 = p == 0 ? 44'sd0 : {p[26], {43{~p[26]}}};
+            else shift44 = $signed({{17{p[26]}}, p}) <<< lsh[4:0];
         end
-    endfunction
-    function signed [19:0] sat20(input signed [47:0] v);
-        sat20 = &v[47:19] || ~|v[47:19] ? v[19:0] : {v[47], {19{~v[47]}}};
     endfunction
 
     reg ph = 0;                       // the beat's second clock
@@ -153,9 +146,9 @@ module hdz_sb_pass (
     reg signed [35:0] cur_dr = 0, cur_di = 0, acc_r = 0, acc_i = 0;
     reg [4:0] seg = 0;
 
-    // ---- the once-a-symbol multipliers
+    // ---- the once-a-symbol products, on U0 and U1 while no pass runs
     reg signed [17:0] v0a = 0, v0b = 0, v1a = 0, v1b = 0;
-    wire signed [35:0] v0 = v0a * v0b, v1 = v1a * v1b;
+    wire signed [35:0] v0, v1;
 
     // ---- issue
     wire signed [11:0] kk_abs = kk < 0 ? -kk : kk;
@@ -172,7 +165,7 @@ module hdz_sb_pass (
     wire signed [35:0] ck_i = kk >= 444 ? c_hi_i : kk <= -444 ? c_lo_i : cur_i + (acc_i >>> 16);
 
     // tag: {mode 2, act, pilot, vneg, upd, keep, bsel, bcls 2, kk 12}
-    localparam TW = 22, DL = 14;
+    localparam TW = 22, DL = 15;
     reg [TW-1:0] tag0 = 0;
     reg [TW-1:0] tag [1:DL-1];
     integer k2;
@@ -198,12 +191,9 @@ module hdz_sb_pass (
         wq_r <= wr_m[w_addr];
         wq_i <= wi_m[w_addr];
     end
-    reg [7:0] ra_addr = 0, rb_addr = 0;
-    reg [9:0] ra_q = 0, rb_q = 0;
-    always @(posedge clk) begin
-        ra_q <= rom[ra_addr];
-        rb_q <= rom[rb_addr];
-    end
+    reg [7:0] rb_addr = 0;
+    reg [9:0] rb_q = 0;
+    always @(posedge clk) rb_q <= rom[rb_addr];
 
     // ---- stage registers (sN: the inputs of stage N)
     // MAIN and PRE; ACC shares S0-S2
@@ -220,16 +210,17 @@ module hdz_sb_pass (
     // E (PRE: q) from S6 on
     reg signed [16:0] s6_er = 0, s6_ei = 0, s7_er = 0, s7_ei = 0, s8_er = 0, s8_ei = 0;
     reg signed [17:0] s6_wr = 0, s6_wi = 0;
-    reg signed [17:0] w_r [7:12], w_i [7:12];
+    reg signed [17:0] w_r [7:13], w_i [7:13];
     reg signed [34:0] s7_a = 0, s7_b = 0, s7_c = 0, s7_d = 0;
     reg [33:0] s7_m1 = 0, s7_m2 = 0;
     reg signed [15:0] s8_zr = 0, s8_zi = 0;
     reg [5:0] s8_bl = 0, s9_bl = 0;
     reg signed [16:0] s9_xr = 0, s9_xi = 0, s10_xr = 0, s10_xi = 0;
     reg signed [26:0] s9_pr = 0, s9_pi = 0;
-    reg signed [16:0] s10_ur = 0, s10_ui = 0;
-    reg signed [35:0] s11_k1 = 0, s11_k2 = 0, s11_k3 = 0;
-    reg signed [21:0] s12_gr = 0, s12_gi = 0;
+    reg signed [43:0] s10_wr = 0, s10_wi = 0;
+    reg signed [16:0] s11_ur = 0, s11_ui = 0, s11_xr = 0, s11_xi = 0;
+    reg signed [35:0] s12_k1 = 0, s12_k2 = 0, s12_k3 = 0;
+    reg signed [21:0] s13_gr = 0, s13_gi = 0;
     // ACC
     reg signed [17:0] a1_zr = 0, a1_zi = 0, a2_zr = 0, a2_zi = 0, a3_zr = 0, a3_zi = 0;
     reg signed [17:0] a3_ar = 0, a3_ai = 0;
@@ -238,12 +229,7 @@ module hdz_sb_pass (
     reg signed [17:0] zp_r = 0, zp_i = 0;
     reg walk_neg = 0;
     reg signed [18:0] a6_hr = 0, a6_hi = 0;
-    reg signed [15:0] a7_hr = 0, a7_hi = 0, a8_hr = 0, a8_hi = 0, a9_hr = 0, a9_hi = 0, a10_hr = 0, a10_hi = 0;
-    reg signed [4:0] a7_e = 0, a8_e = 0, a9_e = 0, a10_e = 0, a11_e = 0;
-    reg [30:0] a8_m1 = 0, a8_m2 = 0;
-    reg [5:0] a9_bl = 0, a10_bl = 0, a11_bl = 0;
-    reg [7:0] a9_mm = 0;
-    reg signed [25:0] a11_pr = 0, a11_pi = 0;
+    reg signed [4:0] a8_e = 0, a9_e = 0, a10_e = 0, a11_e = 0, a12_e = 0, a13_e = 0;
 
     // ---- the shared multipliers: operands for the beat's first clock (ph 0) and second (ph 1)
     reg signed [17:0] ua [0:8], ub [0:8];
@@ -259,38 +245,42 @@ module hdz_sb_pass (
     wire signed [16:0] m_idc = s1_ii - s1_ir, m_icd = s1_ir + s1_ii;
     wire signed [16:0] m_eab = s4_e1r + s4_e1i;
     wire signed [17:0] m_cdc = s4_ci - s4_cr, m_ccd = s4_cr + s4_ci;
-    wire signed [17:0] l_ab = s10_xr + s10_xi, l_dc = s10_ui - s10_ur, l_cd = s10_ur + s10_ui;
-    wire signed [17:0] rq_a = {8'd0, ra_q}, rq_b = {8'd0, rb_q};
+    wire signed [17:0] l_ab = s11_xr + s11_xi, l_dc = s11_ui - s11_ur, l_cd = s11_ur + s11_ui;
+    wire signed [17:0] rq_b = {8'd0, rb_q};
     integer ku;
+    wire scalar = st == S_DEC || st == S_FIT || st == S_POST;
+    assign v0 = up[0];
+    assign v1 = up[1];
     always @(*) begin
         for (ku = 0; ku < 9; ku = ku + 1) begin ua[ku] = 0; ub[ku] = 0; end
         // e1 = X (1/H), ACC: X turned by -phi: S1. The reciprocal's products: S8, second clock
         ua[0] = ph ? s1_xi : s1_ir;      ub[0] = ph ? m_icd : m_xab;
         ua[1] = ph ? -s8_ei : s1_xr;     ub[1] = ph ? rq_b : m_idc;
         ua[3] = ph ? s8_er : s4_e1r;     ub[3] = ph ? rq_b : m_cdc;
+        // |E|^2 (PRE: |q|^2, ACC: |H|^2): S6
+        ua[6] = ph ? s6_ei : s6_er;      ub[6] = ph ? s6_ei : s6_er;
+        if (scalar) begin
+            ua[0] = v0a;                     ub[0] = v0b;
+            ua[1] = v1a;                     ub[1] = v1b;
+        end
         if (mode != M_ACC) begin
             // E = e1 c: S4
             ua[2] = ph ? s4_e1i : s4_cr;     ub[2] = ph ? m_ccd : m_eab;
             // z = E w, |E|^2: S6
             ua[4] = s6_er;                   ub[4] = ph ? s6_wi : s6_wr;
             ua[5] = s6_ei;                   ub[5] = ph ? s6_wr : s6_wi;
-            ua[6] = ph ? s6_ei : s6_er;      ub[6] = ph ? s6_ei : s6_er;
-            // the step, err u: S10
-            ua[7] = ph ? s10_xi : s10_ur;    ub[7] = ph ? l_cd : l_ab;
-            ua[8] = s10_xr;                  ub[8] = l_dc;
+            // the step, err u: S11
+            ua[7] = ph ? s11_xi : s11_ur;    ub[7] = ph ? l_cd : l_ab;
+            ua[8] = s11_xr;                  ub[8] = l_dc;
         end else begin
-            // the walk's dot product: S4
+            // the walk's dot product: S4, first clock
             ua[2] = a4_zr;                   ub[2] = zp_r;
-            ua[3] = a4_zi;                   ub[3] = zp_i;
-            // |H|^2: S7
-            ua[7] = ph ? a7_hi : a7_hr;      ub[7] = ph ? a7_hi : a7_hr;
-            // 1/H's table products: S10
-            ua[4] = a10_hr;                  ub[4] = rq_a;
-            ua[5] = -a10_hi;                 ub[5] = rq_a;
+            if (!ph) begin ua[3] = a4_zi;    ub[3] = zp_i; end
         end
     end
 
     wire signed [15:0] e1_r = sat16(s3_rr >>> (15 + s3_e)), e1_i = sat16(s3_ri >>> (15 + s3_e));
+    wire signed [7:0] u_sh = mode == M_PRE ? 8'sd14 : mode == M_ACC ? 8'sd20 : 8'sd16;
     // |E|^2 (PRE: |q|^2) and its table index (S7)
     wire [34:0] e_m = s7_m1 + s7_m2;
     wire [5:0] em_bl = bitlen(e_m == 0 ? 36'd1 : {1'b0, e_m});
@@ -298,15 +288,14 @@ module hdz_sb_pass (
     wire signed [36:0] dot = a5_d1 + a5_d2;
     wire w_flip = dot != 0 && (dot < 0) != walk_neg;
     wire h_neg = `T_PILOT(tag[5]) ? `T_VNEG(tag[5]) : w_flip;
-    // H to 15 bits (ACC S6)
+    // H to 15 bits: its larger part's length (ACC S6), then the shift (S7)
     wire [17:0] h_ar = a6_hr < 0 ? -a6_hr : a6_hr, h_ai = a6_hi < 0 ? -a6_hi : a6_hi;
     wire [17:0] h_big = h_ar > h_ai ? h_ar : h_ai;
     wire [5:0] h_bl = bitlen(h_big == 0 ? 36'd1 : {18'd0, h_big});
-    wire signed [5:0] h_e = $signed({1'b0, h_bl}) - 6'sd15;
-    wire signed [33:0] h_wr = h_e >= 0 ? a6_hr >>> h_e : a6_hr <<< (-h_e);
-    wire signed [33:0] h_wi = h_e >= 0 ? a6_hi >>> h_e : a6_hi <<< (-h_e);
-    // H at 15 bits makes |H|^2 29 to 31 bits, or 0 (ACC S8)
-    wire [31:0] h_m = a8_m1 + a8_m2;
+    reg signed [18:0] a7_hr = 0, a7_hi = 0;
+    reg signed [5:0] a7_e6 = 0;
+    wire signed [33:0] h_wr = a7_e6 >= 0 ? a7_hr >>> a7_e6 : a7_hr <<< (-a7_e6);
+    wire signed [33:0] h_wi = a7_e6 >= 0 ? a7_hi >>> a7_e6 : a7_hi <<< (-a7_e6);
     // decisions (MAIN S8)
     function signed [16:0] level(input signed [15:0] v);
         level = v > LV_T ? LV_2A : v < -LV_T ? -LV_2A : v >= 0 ? LV_A : -LV_A;
@@ -362,8 +351,8 @@ module hdz_sb_pass (
             s5_qi <= s4_qi;
             w_addr <= `T_ADDR(tag[4]);
             // S5: E (PRE: q); the tap
-            s6_er <= mode == M_PRE ? s5_qr : sat17s((s5_k1 - s5_k3) >>> 11);
-            s6_ei <= mode == M_PRE ? s5_qi : sat17s((s5_k1 + s5_k2) >>> 11);
+            s6_er <= mode == M_PRE ? s5_qr : mode == M_ACC ? $signed(h_wr[15:0]) : sat17s((s5_k1 - s5_k3) >>> 11);
+            s6_ei <= mode == M_PRE ? s5_qi : mode == M_ACC ? $signed(h_wi[15:0]) : sat17s((s5_k1 + s5_k2) >>> 11);
             s6_wr <= wq_r;
             s6_wi <= wq_i;
             // S6: z's products, |E|^2's
@@ -377,7 +366,7 @@ module hdz_sb_pass (
             s7_ei <= s6_ei;
             w_r[7] <= s6_wr;
             w_i[7] <= s6_wi;
-            for (kd = 8; kd <= 12; kd = kd + 1) begin w_r[kd] <= w_r[kd - 1]; w_i[kd] <= w_i[kd - 1]; end
+            for (kd = 8; kd <= 13; kd = kd + 1) begin w_r[kd] <= w_r[kd - 1]; w_i[kd] <= w_i[kd - 1]; end
             if (st == S_FIT) for (kd = 0; kd < 4; kd = kd + 1) bsum[kd] <= 0;
             else if (`T_MODE(tag[7]) == M_MAIN && `T_BSEL(tag[7])) bsum[`T_BCLS(tag[7])] <= bsum[`T_BCLS(tag[7])] + emag;
             // S7: z; the reciprocal's table index
@@ -407,22 +396,27 @@ module hdz_sb_pass (
                            scr_lp[31:2]};
                 n_spec <= n_spec + (big_r && !big_i ? 17'sd45 : -17'sd55);
             end
-            // S9: u = 2^24 conj(E) / |E|^2 (PRE: the pilot's inverse, 2^22 / q), 17 bits
-            s10_ur <= sat17(shift_sat20($signed({s9_pr[26], s9_pr}), $signed({2'b0, s9_bl}) - (mode == M_PRE ? 8'sd14 : 8'sd16)));
-            s10_ui <= sat17(shift_sat20($signed({s9_pi[26], s9_pi}), $signed({2'b0, s9_bl}) - (mode == M_PRE ? 8'sd14 : 8'sd16)));
+            // S9, S10: u = 2^24 conj(E) / |E|^2 (PRE: the pilot's inverse, 2^22 / q; ACC: 1/H, 2^28 / H at 15 bits),
+            // shifted, then saturated to 17 bits
+            s10_wr <= shift44(s9_pr, $signed({2'b0, s9_bl}) - u_sh);
+            s10_wi <= shift44(s9_pi, $signed({2'b0, s9_bl}) - u_sh);
             s10_xr <= s9_xr;
             s10_xi <= s9_xi;
-            // S10: the step's products, err u
-            s11_k1 <= uh[7];
-            s11_k2 <= uh[8];
-            s11_k3 <= up[7];
-            // S11: the step
-            s12_gr <= (s11_k1 - s11_k3) >>> 14;
-            s12_gi <= (s11_k1 + s11_k2) >>> 14;
-            // S12: the tap
-            if (`T_MODE(tag[12]) == M_MAIN && `T_UPD(tag[12]) && tracking) begin
-                wr_m[`T_ADDR(tag[12])] <= sat18(w_r[12] + s12_gr);
-                wi_m[`T_ADDR(tag[12])] <= sat18(w_i[12] + s12_gi);
+            s11_ur <= sat17(s10_wr);
+            s11_ui <= sat17(s10_wi);
+            s11_xr <= s10_xr;
+            s11_xi <= s10_xi;
+            // S11: the step's products, err u
+            s12_k1 <= uh[7];
+            s12_k2 <= uh[8];
+            s12_k3 <= up[7];
+            // S12: the step
+            s13_gr <= (s12_k1 - s12_k3) >>> 14;
+            s13_gi <= (s12_k1 + s12_k2) >>> 14;
+            // S13: the tap
+            if (`T_MODE(tag[13]) == M_MAIN && `T_UPD(tag[13]) && tracking) begin
+                wr_m[`T_ADDR(tag[13])] <= sat18(w_r[13] + s13_gr);
+                wi_m[`T_ADDR(tag[13])] <= sat18(w_i[13] + s13_gi);
             end
 
             // ACC S0
@@ -456,46 +450,20 @@ module hdz_sb_pass (
             a6_hr <= h_neg ? -a5_zr : a5_zr;
             a6_hi <= h_neg ? -a5_zi : a5_zi;
             if (`T_MODE(tag[5]) == M_ACC && `T_ACT(tag[5])) walk_neg <= h_neg;
-            // S6: H to 15 bits
-            a7_hr <= h_wr[15:0];
-            a7_hi <= h_wi[15:0];
-            a7_e <= h_e[4:0];
-            // S7: |H|^2's products
-            a8_m1 <= uh[7];
-            a8_m2 <= up[7];
-            a8_hr <= a7_hr;
-            a8_hi <= a7_hi;
-            a8_e <= a7_e;
-            // S8: the table index
-            a9_bl <= h_m[30] ? 6'd31 : h_m[29] ? 6'd30 : h_m[28] ? 6'd29 : 6'd1;
-            a9_mm <= h_m[30] ? h_m[29:22] : h_m[29] ? h_m[28:21] : h_m[27:20];
-            // S9: the table read
-            ra_addr <= a9_mm;
-            a9_hr <= a8_hr;
-            a9_hi <= a8_hi;
+            // S6: H's length; S7: H to 15 bits, into S6-S9 as E; its exponent alongside
+            a7_hr <= a6_hr;
+            a7_hi <= a6_hi;
+            a7_e6 <= $signed({1'b0, h_bl}) - 6'sd15;
+            a8_e <= a7_e6[4:0];
             a9_e <= a8_e;
-            a10_bl <= a9_bl;
-            a10_hr <= a9_hr;
-            a10_hi <= a9_hi;
             a10_e <= a9_e;
-            // S10: the products
-            a11_pr <= up[4];
-            a11_pi <= up[5];
-            a11_bl <= a10_bl;
             a11_e <= a10_e;
-            // S11: 1/H into the spare bank (p is 0 when |H|^2 is)
-            if (`T_MODE(tag[11]) == M_ACC && `T_ACT(tag[11]))
-                inv_m[{~ib, `T_ADDR(tag[11])}] <= {h_inv(a11_pr, a11_bl), h_inv(a11_pi, a11_bl), a11_e};
+            a12_e <= a11_e;
+            a13_e <= a12_e;
+            // S13: 1/H into the spare bank
+            if (`T_MODE(tag[13]) == M_ACC && `T_ACT(tag[13])) inv_m[{~ib, `T_ADDR(tag[13])}] <= {s11_ur[15:0], s11_ui[15:0], a13_e};
         end
     end
-    function [15:0] h_inv(input signed [25:0] p, input [5:0] bl);
-        reg signed [25:0] w;
-        begin
-            w = bl == 31 ? p >>> 11 : bl == 30 ? p >>> 10 : p >>> 9;
-            h_inv = w[15:0];
-        end
-    endfunction
-
     // ---- the sequencer: steps at the end of a beat; sb_done, pilot inverses and the CORDIC are caught every clock
     // the coherence test's operands, shifted together until all are under 2^17 (judged on magnitudes)
     reg signed [27:0] da = 0, db = 0;
@@ -503,12 +471,13 @@ module hdz_sb_pass (
     wire dec_big = dma[27:17] != 0 || dmb[27:17] != 0 || dce[27:17] != 0 || dcp[27:17] != 0;
     wire nx_big = (nx < 0 ? -nx : nx) >= 40'sd32768 || (ny < 0 ? -ny : ny) >= 40'sd32768;
     reg signed [47:0] p_aa = 0;
+    wire signed [47:0] v0w = v0;
+    wire signed [47:0] v23 = (v0w <<< 4) + (v0w <<< 2) + (v0w <<< 1) + v0w;     // 23 v0 without a multiplier
     wire [31:0] tf = t - frame_b;
     wire [31:0] t_o0 = t - o0_b;
-    reg signed [21:0] cm [0:3], bval [0:3];
-    reg signed [23:0] cm_sum = 0;
+    reg signed [15:0] cm [0:3];
+    reg signed [17:0] bval [0:3];
     reg signed [29:0] best_v = 0;
-    wire signed [47:0] v_hl = ($signed({{12{v0[35]}}, v0}) <<< 17) + v1;     // h 2^17 + l, each times K
     reg [1:0] best = 0;
     integer kt;
     reg [4:0] fq = 0;
@@ -527,11 +496,11 @@ module hdz_sb_pass (
             q_ep <= ep;
         end
         if (c_done) begin phi_got <= 1; phi_ang <= c_ang; end
-        // PRE S10: the pilot's inverse shifted in at the top; S_FIT shifts the same way
-        if (ph && (`T_MODE(tag[10]) == M_PRE || st == S_FIT && step == 2)) begin
+        // PRE S11: the pilot's inverse shifted in at the top; S_FIT shifts the same way
+        if (ph && (`T_MODE(tag[11]) == M_PRE || st == S_FIT && step == 2)) begin
             for (kt = 0; kt < 23; kt = kt + 1) begin pc_r[kt] <= pc_r[kt + 1]; pc_i[kt] <= pc_i[kt + 1]; end
-            pc_r[23] <= s10_ur;
-            pc_i[23] <= s10_ui;
+            pc_r[23] <= s11_ur;
+            pc_i[23] <= s11_ui;
         end
         if (ph) case (st)
             S_IDLE: if (pending) begin
@@ -572,9 +541,9 @@ module hdz_sb_pass (
                     step <= 2;
                 end
                 2: begin
-                    hi <= coh && (p_aa <<< 6) > 23 * v0;
+                    hi <= coh && (p_aa <<< 6) > v23;
                     sym_t <= t;
-                    if (coh && (p_aa <<< 6) > 23 * v0) begin
+                    if (coh && (p_aa <<< 6) > v23) begin
                         clear_z <= run == 0;
                         if (run == 0) phi <= 0;
                         step <= 0;
@@ -700,51 +669,39 @@ module hdz_sb_pass (
                 end
             endcase
             S_POST: begin
-                // a class a beat, the four values in shift registers: cm = bsum K >> 16 (as h 2^17 + l), then
-                // bval = cm - ((sum - cm) 21845 >> 16), then each score plus the bval of its class this symbol,
-                // then the argmax, first on ties
+                // a class's mean, its sum held to 17 bits, times 4 less all four's sum: three times hdzrx's boost;
+                // each score takes its class this symbol, (k - j) mod 4, then the argmax, first on ties
                 step <= step + 1'd1;
-                if (step < 4) begin
-                    v0a <= $signed({11'd0, bsum[step[1:0]][23:17]});
-                    v0b <= $signed({1'b0, boost_k(step[1:0])});
-                    v1a <= $signed({1'b0, bsum[step[1:0]][16:0]});
-                    v1b <= $signed({1'b0, boost_k(step[1:0])});
-                    if (step == 0) cm_sum <= 0;
+                if (step == 0 || step == 1) begin
+                    v0a <= $signed({1'b0, bsum[{step[0], 1'b0}] > 24'h1ffff ? 17'h1ffff : bsum[{step[0], 1'b0}][16:0]});
+                    v0b <= $signed({1'b0, boost_k({step[0], 1'b0})});
+                    v1a <= $signed({1'b0, bsum[{step[0], 1'b1}] > 24'h1ffff ? 17'h1ffff : bsum[{step[0], 1'b1}][16:0]});
+                    v1b <= $signed({1'b0, boost_k({step[0], 1'b1})});
                 end
-                if (step >= 1 && step <= 4) begin
-                    cm[3] <= v_hl >>> 16;
-                    for (kt = 0; kt < 3; kt = kt + 1) cm[kt] <= cm[kt + 1];
-                    cm_sum <= cm_sum + (v_hl >>> 16);
+                if (step == 1 || step == 2) begin
+                    cm[2] <= v0 >>> 16;
+                    cm[3] <= v1 >>> 16;
+                    cm[0] <= cm[2];
+                    cm[1] <= cm[3];
                 end
-                if (step >= 5 && step <= 8) begin
-                    v0a <= (cm_sum - cm[0]) >>> 17;
-                    v0b <= 18'sd21845;
-                    v1a <= $signed({1'b0, cm_sum - cm[0]}) & 18'h1ffff;
-                    v1b <= 18'sd21845;
-                    for (kt = 0; kt < 3; kt = kt + 1) cm[kt] <= cm[kt + 1];
-                    cm[3] <= cm[0];
-                end
-                if (step >= 6 && step <= 9) begin
-                    bval[3] <= cm[3] - (v_hl >>> 16);
-                    for (kt = 0; kt < 3; kt = kt + 1) bval[kt] <= bval[kt + 1];
-                end
-                // turn the bvals so bval[0] is the one score 0 takes: class (k - j) mod 4 for score k
-                if (step >= 10 && step < 13 && step - 5'd10 < (5'd4 - j[1:0]) % 4) begin
+                if (step == 3)
+                    for (kt = 0; kt < 4; kt = kt + 1) bval[kt] <= (cm[kt] <<< 2) - (cm[0] + cm[1] + cm[2] + cm[3]);
+                // turn the bvals so bval[0] is the one score 0 takes
+                if (step >= 4 && step < 7 && step - 5'd4 < (5'd4 - j[1:0]) % 4) begin
                     for (kt = 0; kt < 3; kt = kt + 1) bval[kt] <= bval[kt + 1];
                     bval[3] <= bval[0];
                 end
-                if (step >= 13 && step <= 16) begin
-                    if (boost_on) score[3] <= score[0] + bval[0];
-                    else score[3] <= score[0];
+                if (step >= 7 && step <= 10) begin
+                    score[3] <= boost_on ? score[0] + bval[0] : score[0];
                     for (kt = 0; kt < 3; kt = kt + 1) begin score[kt] <= score[kt + 1]; bval[kt] <= bval[kt + 1]; end
                     bval[3] <= bval[0];
                 end
-                if (step >= 17 && step <= 20) begin
-                    if (step == 17 || score[0] > best_v) begin best_v <= score[0]; best <= step - 5'd17; end
+                if (step >= 11 && step <= 14) begin
+                    if (step == 11 || score[0] > best_v) begin best_v <= score[0]; best <= step - 5'd11; end
                     for (kt = 0; kt < 3; kt = kt + 1) score[kt] <= score[kt + 1];
                     score[3] <= score[0];
                 end
-                if (step == 21) begin
+                if (step == 15) begin
                     if (boost_on && j == ND - 1) begin
                         o0 <= 5'd4 + {best, 3'd0};
                         o0_ok <= 1;

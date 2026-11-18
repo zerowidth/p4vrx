@@ -45,46 +45,64 @@ module hdz_sb_in (
     wire signed [11:0] n_s = n[9] ? $signed({2'b11, n}) : $signed({2'b00, n});
     wire signed [11:0] bin = n_s - kshift;
     wire signed [11:0] idx12 = bin + 12'sd512;
-    wire [19:0] noff = n * in_off[9:0];        // only the turn mod 1024 matters
-    wire [9:0] t_idx = -noff[9:0];
+    // n off mod 1024, the turn's only bits, as shifted adds rather than a multiplier: pairs of terms at c, their
+    // sum and the table read at c+1
+    function [9:0] pair(input [1:0] nb, input [9:0] o, input [3:0] sh);
+        pair = (nb[0] ? o << sh : 10'd0) + (nb[1] ? o << (sh + 1) : 10'd0);
+    endfunction
+    reg [9:0] np0 = 0, np1 = 0, np2 = 0, np3 = 0, np4 = 0;
+    wire [9:0] noff = np0 + np1 + np2 + np3 + np4;
+    wire [9:0] t_idx = -noff;
     reg [23:0] lut_a = 0;
     reg [6:0] v = 0;                  // v[k]: the bin that arrived k + 1 clocks ago
     reg bank = 0;                     // the bank being filled
+    reg s0_first = 0, s0_last = 0, s0_resync = 0, s0_bank = 0;
+    reg [9:0] s0_i = 0;
+    reg signed [11:0] s0_re = 0, s0_im = 0;
     reg s1_first = 0, s1_last = 0, s1_resync = 0, s1_bank = 0;
     reg [9:0] s1_i = 0;
     reg signed [11:0] s1_re = 0, s1_im = 0;
     always @(posedge clk) begin
         v <= {v[5:0], in_v};
         if (in_v) begin
-            lut_a <= lut[t_idx];
-            s1_i <= idx12[9:0];
-            s1_re <= in_re;
-            s1_im <= in_im;
-            s1_first <= in_pos == 0;
-            s1_last <= in_pos == 1023;
-            s1_resync <= in_resync;
-            s1_bank <= in_pos == 0 ? ~bank : bank;
+            np0 <= pair(n[1:0], in_off[9:0], 0);
+            np1 <= pair(n[3:2], in_off[9:0], 2);
+            np2 <= pair(n[5:4], in_off[9:0], 4);
+            np3 <= pair(n[7:6], in_off[9:0], 6);
+            np4 <= pair(n[9:8], in_off[9:0], 8);
+            s0_i <= idx12[9:0];
+            s0_re <= in_re;
+            s0_im <= in_im;
+            s0_first <= in_pos == 0;
+            s0_last <= in_pos == 1023;
+            s0_resync <= in_resync;
+            s0_bank <= in_pos == 0 ? ~bank : bank;
             if (in_pos == 0) bank <= ~bank;
+        end
+        if (v[0]) begin
+            lut_a <= lut[t_idx];
+            {s1_i, s1_re, s1_im, s1_first, s1_last, s1_resync, s1_bank} <=
+                {s0_i, s0_re, s0_im, s0_first, s0_last, s0_resync, s0_bank};
         end
         lut_q <= lut[lut_addr];
     end
 
-    // c+1, c+2: the turn, (a + jb)(c + jd) as c(a + b) - b(c + d) and c(a + b) + a(d - c), rounded from Q11
+    // c+2, c+3: the turn, (a + jb)(c + jd) as c(a + b) - b(c + d) and c(a + b) + a(d - c), rounded from Q11
     wire signed [11:0] lc = lut_a[11:0], ls = lut_a[23:12];
     wire signed [12:0] ab = s1_re + s1_im, dc = ls - lc, cd = lc + ls;
     reg signed [25:0] k1 = 0, k2 = 0;
     // U0 takes k1 then k3; U1 k2
-    wire signed [25:0] u0 = v[0] ? lc * ab : s1_im * cd;
+    wire signed [25:0] u0 = v[1] ? lc * ab : s1_im * cd;
     wire signed [25:0] k3 = u0;
     reg signed [12:0] x_re = 0, x_im = 0;
     reg x_first = 0, x_last = 0, x_resync = 0, x_bank = 0;
     reg [9:0] x_i = 0;
     always @(posedge clk) begin
-        if (v[0]) begin
+        if (v[1]) begin
             k1 <= u0;
             k2 <= s1_re * dc;
         end
-        if (v[1]) begin
+        if (v[2]) begin
             x_re <= (k1 - k3 + 26'sd1024) >>> 11;
             x_im <= (k1 + k2 + 26'sd1024) >>> 11;
             x_i <= s1_i;
@@ -95,17 +113,17 @@ module hdz_sb_in (
         end
     end
 
-    // c+3: write; c+4: read the symbol before's bin. Port A does both, port B is the pass's.
+    // c+4: write; c+5: read the symbol before's bin. Port A does both, port B is the pass's.
     reg signed [12:0] p_re = 0, p_im = 0;
     reg signed [12:0] y_re = 0, y_im = 0;
     reg y_first = 0, y_last = 0, y_resync = 0, y_bank = 0;
     reg [9:0] y_i = 0;
-    wire [10:0] a_addr = v[2] ? {x_bank, x_i} : {~x_bank, x_i};
+    wire [10:0] a_addr = v[3] ? {x_bank, x_i} : {~x_bank, x_i};
     always @(posedge clk) begin
-        if (v[2]) buff[a_addr] <= {x_re, x_im};
-        if (v[3]) {p_re, p_im} <= buff[a_addr];
+        if (v[3]) buff[a_addr] <= {x_re, x_im};
+        if (v[4]) {p_re, p_im} <= buff[a_addr];
         {rd_re, rd_im} <= buff[{rd_bank, rd_addr}];
-        if (v[3]) begin
+        if (v[4]) begin
             y_re <= x_re;
             y_im <= x_im;
             y_i <= x_i;
@@ -116,14 +134,14 @@ module hdz_sb_in (
         end
     end
 
-    // c+5, c+6: X conj(P) as c(a + b) - b(c + d) and c(a + b) + a(d - c) with c + jd = conj(P); |X|^2
+    // c+6, c+7: X conj(P) as c(a + b) - b(c + d) and c(a + b) + a(d - c) with c + jd = conj(P); |X|^2
     wire signed [11:0] b2 = $signed({2'b0, y_i}) - 12'sd512;
     wire active = b2 >= -444 && b2 <= 444 && !(b2 >= -7 && b2 <= 3);
     wire signed [13:0] yab = y_re + y_im, pdc = -p_im - p_re, pcd = p_re - p_im;
     reg signed [27:0] c1 = 0, c2 = 0, c4 = 0;
     // U2 takes c1 then c3, U3 c2 then c5, U4 c4
-    wire signed [27:0] u2 = v[4] ? p_re * yab : y_im * pcd;
-    wire signed [27:0] u3 = v[4] ? y_re * pdc : y_im * y_im;
+    wire signed [27:0] u2 = v[5] ? p_re * yab : y_im * pcd;
+    wire signed [27:0] u3 = v[5] ? y_re * pdc : y_im * y_im;
     wire signed [27:0] c3 = u2, c5 = u3;
     reg have_prev = 0, coherent = 0;
     reg signed [39:0] a_re = 0, a_im = 0;
@@ -133,12 +151,12 @@ module hdz_sb_in (
     wire signed [39:0] t_ex = (y_first ? 40'sd0 : $signed(a_ex)) + (active ? c4 + c5 : 28'sd0);
     always @(posedge clk) begin
         done <= 0;
-        if (v[4]) begin
+        if (v[5]) begin
             c1 <= u2;
             c2 <= u3;
             c4 <= y_re * y_re;
         end
-        if (v[5]) begin
+        if (v[6]) begin
             a_re <= t_re;
             a_im <= t_im;
             a_ex <= t_ex;

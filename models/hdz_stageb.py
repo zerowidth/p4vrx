@@ -258,11 +258,13 @@ def interp(k, xp, fp):
 def boost(er, ei, j):
     """The first frame's scattered-pilot class boosts, as hdzrx's scattered_offset_d0, with |re| + |im|."""
     mag = np.abs(er) + np.abs(ei)
-    cm = np.array([(int(mag[BOOST_SEL[c]].sum()) * BOOST_K[c]) >> 16 for c in range(4)], np.int64)
+    # each class's mean, its sum held to 17 bits so the product is one multiplier's
+    cm = np.array([(min(int(mag[BOOST_SEL[c]].sum()), (1 << 17) - 1) * BOOST_K[c]) >> 16 for c in range(4)], np.int64)
     s = np.zeros(4, np.int64)
     for c0 in range(4):
         c = ((4 + 8 * c0 - 8 * j) % 32) // 8
-        s[c0] = cm[c] - (((int(cm.sum()) - int(cm[c])) * 21845) >> 16)
+        # three times the class's mean less the others' mean: the argmax needs no divide by 3
+        s[c0] = 4 * cm[c] - int(cm.sum())
     return s
 
 
