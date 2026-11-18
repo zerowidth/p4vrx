@@ -34,6 +34,8 @@ const hz_mode *hz_mode_detect(int ntrain, int frame_symbols)
         for (int i = 0; i < hz_nmodes; ++i)
             if (fabsf(hz_modes[i].frame_symbols - frame_symbols) < 3) fit = &hz_modes[i], ++fits;
         if (fits > 1) return ntrain <= 30 ? &hz_modes[0] : &hz_modes[3];
+        /* a 720p60 run (12-14) a 1080p30 length on: the next frame's run was missed, not a 1080p30 frame */
+        if (fit == &hz_modes[2] && ntrain <= 21) return &hz_modes[0];
         if (fit) return fit;
     }
     if (ntrain <= 21) return &hz_modes[0];

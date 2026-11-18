@@ -31,6 +31,6 @@ Adopted: narrow filter for HDZero grabs. The capture path works on live HDZero; 
 
 ## Next
 
-- The C port: tolerate a missed special symbol, and take 1080p30 only when its specials say so.
+- The C port: frames whose start is misplaced (26 left with 0-2 or 4 specials). The joined frames are fixed: a 720p60-length training run a 1080p30 length before the next now decodes as 720p60, which lifts the R8 set from 152 to 170 good frames of 196; the 2026-11-04 captures decode as before (191206, 191225 11 frames, 191250 10, all good).
 - The detector's false positives on analog, from the R4 set.
 - Gain: the AGC swung 50-77 between grabs on one pilot.
