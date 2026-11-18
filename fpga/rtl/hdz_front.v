@@ -120,14 +120,17 @@ module hdz_front #(
     wire [15:0] ya;
     ce_ring #(.WIDTH(16), .DEPTH(1024), .ABITS(10)) dly_y (.clk(clk), .ce(y_v), .wdata({b_i, b_q}), .rdata(ya));
     wire signed [7:0] a_i = ya[15:8], a_q = ya[7:0];
+    wire signed [8:0] cd_ab = b_i - b_q, cd_aq = a_q - a_i, cd_nb = -b_q, cd_s = a_i + a_q;
+    wire signed [17:0] ck1 = a_i * cd_ab, ck2 = b_i * cd_aq, ck3 = cd_nb * cd_s;
     reg c1_v = 0;
     reg [31:0] c1_n = 0;
     reg signed [16:0] pr_i = 0, pr_q = 0;
     always @(posedge clk) begin
         c1_v <= y_v;
         if (y_v) begin
-            pr_i <= a_i * b_i + a_q * b_q;
-            pr_q <= a_q * b_i - a_i * b_q;
+            // a conj(b) with three 9x9 products: (b_i - j b_q)(a_i + j a_q)
+            pr_i <= ck1 - ck3;
+            pr_q <= ck1 + ck2;
             c1_n <= yn;
         end
     end
@@ -203,29 +206,30 @@ module hdz_front #(
         if (ph_take) ph_pend <= 0;
     end
 
-    // ---- CORDIC on the summed correlation: its angle in 2^-16 turns
+    // ---- CORDIC on the summed correlation: its angle in 2^-16 turns, the sum first shifted under 2^15
     localparam [16 * 14 - 1:0] ATAN = {16'd1, 16'd3, 16'd5, 16'd10, 16'd20, 16'd41, 16'd81, 16'd163, 16'd326,
                                       16'd651, 16'd1297, 16'd2555, 16'd4836, 16'd8192};
     reg [1:0] cst = 0;
     reg [3:0] cit = 0;
-    reg signed [39:0] cx = 0, cy = 0;
+    reg signed [39:0] cnx = 0, cny = 0;
+    reg signed [17:0] cx = 0, cy = 0;
     reg [15:0] cz = 0;
     reg st_pend = 0;
     reg [31:0] st_new = 0;
-    wire [39:0] ax = cx[39] ? -cx : cx, ay = cy[39] ? -cy : cy;
+    wire [39:0] ax = cnx[39] ? -cnx : cnx, ay = cny[39] ? -cny : cny;
     always @(posedge clk) begin
         case (cst)
             0: if (st_go) begin
-                cx <= cfo_i;
-                cy <= cfo_q;
+                cnx <= cfo_i;
+                cny <= cfo_q;
                 cst <= 1;
             end
-            1: if (ax >= (40'd1 << 23) || ay >= (40'd1 << 23)) begin
-                cx <= cx >>> 1;
-                cy <= cy >>> 1;
+            1: if (ax >= 40'd32768 || ay >= 40'd32768) begin
+                cnx <= cnx >>> 1;
+                cny <= cny >>> 1;
             end else begin
-                if (cx < 0) begin cx <= -cx; cy <= -cy; cz <= 16'h8000; end
-                else cz <= 0;
+                if (cnx < 0) begin cx <= -cnx[17:0]; cy <= -cny[17:0]; cz <= 16'h8000; end
+                else begin cx <= cnx[17:0]; cy <= cny[17:0]; cz <= 0; end
                 cit <= 0;
                 cst <= 2;
             end
@@ -371,7 +375,13 @@ module hdz_front #(
     wire [11:0] k_eff = first_bin ? (started ? kcur + 1'd1 : 12'd0) : kcur;
     wire ag_take = first_bin && ag_pend && ag_at == k_eff;
     wire [7:0] agc_eff = ag_take ? ag_new : agc;
-    wire [15:0] gp = g_q * agc_eff;
+    // g_q agc_eff by shifted adds: the multipliers are all taken
+    reg [15:0] gp;
+    integer kg;
+    always @(*) begin
+        gp = 0;
+        for (kg = 0; kg < 8; kg = kg + 1) if (agc_eff[kg]) gp = gp + ({8'd0, g_q} << kg);
+    end
     wire signed [34:0] pm_re = sc_re * $signed({1'b0, gp}), pm_im = sc_im * $signed({1'b0, gp});
     wire signed [21:0] ar = pm_re >>> 13, ai = pm_im >>> 13;
     wire [21:0] aar = ar[21] ? -ar : ar, aai = ai[21] ? -ai : ai;

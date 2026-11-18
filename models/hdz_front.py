@@ -120,9 +120,9 @@ ATAN = [int(round(np.arctan(2.0 ** -k) / (2 * np.pi) * (1 << 16))) for k in rang
 
 
 def cordic_angle(x, y):
-    """Angle of (x, y) in 1/65536 turns (16-bit), vectoring CORDIC on integers after scaling to 24 bits."""
+    """Angle of (x, y) in 1/65536 turns (16-bit), vectoring CORDIC on integers after scaling under 2^15."""
     x, y = int(x), int(y)
-    while max(abs(x), abs(y)) >= (1 << 23):
+    while max(abs(x), abs(y)) >= (1 << 15):
         x, y = x >> 1, y >> 1
     z = 0
     if x < 0:
