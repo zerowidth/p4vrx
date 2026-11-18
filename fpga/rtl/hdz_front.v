@@ -1,6 +1,8 @@
 // HDZero front end: the C5's 40 MS/s I/Q in, per-symbol 1,024-point spectra out as 14-bit bus words. Bit for bit
 // with models/hdz_front.py, which describes each block; the bus format is in docs/hdzero-fpga.md.
-module hdz_front (
+module hdz_front #(
+    parameter WITH_BUS = 1    // the spectra as bus words; stage B's input doesn't need them
+) (
     input  wire       clk,
     input  wire       in_v,
     input  wire [6:0] in_i,
@@ -11,7 +13,15 @@ module hdz_front (
     output reg  [10:0] peak_bin = 0,
     output reg  [15:0] theta = 0,
     output reg  [7:0]  agc = 32,
-    output reg  [11:0] symbols = 0
+    output reg  [11:0] symbols = 0,
+    // stage B's input: each bin x G[k] A >> 9 to 12 bits, in the FFT's order, with its symbol's window offset
+    // (mod 1024) and resync flag
+    output reg         sb_v = 0,
+    output reg  [9:0]  sb_pos = 0,
+    output reg  signed [11:0] sb_re = 0,
+    output reg  signed [11:0] sb_im = 0,
+    output reg  [9:0]  sb_off = 0,
+    output reg         sb_resync = 0
 );
     localparam SYM = 1056, N = 1024, BLOCK = 64, FIRST = 1055, DELAY = 64, NEAR = 16, START = 24;
     // used before the blocks that make them
@@ -272,7 +282,9 @@ module hdz_front (
         end
     end
     wire signed [11:0] lc = lut_q[11:0], ls = lut_q[23:12];
-    wire signed [29:0] zr = z1_i * lc - z1_q * ls + 30'sd1024, zi = z1_i * ls + z1_q * lc + 30'sd1024;
+    // (a + jb)(c + jd) with three products: c(a + b) - b(c + d), c(a + b) + a(d - c)
+    wire signed [29:0] zk1 = lc * (z1_i + z1_q), zk2 = z1_i * (ls - lc), zk3 = z1_q * (lc + ls);
+    wire signed [29:0] zr = zk1 - zk3 + 30'sd1024, zi = zk1 + zk2 + 30'sd1024;
     reg z_v = 0;
     reg [31:0] z_n = 0;
     reg signed [18:0] z_i = 0, z_q = 0;
@@ -366,6 +378,24 @@ module hdz_front (
     function [6:0] sat7(input signed [21:0] v);
         sat7 = v > 63 ? 7'd63 : v < -63 ? 7'h41 : v[6:0];
     endfunction
+    function signed [11:0] sat12(input signed [34:0] v);
+        sat12 = v > 2047 ? 12'sd2047 : v < -2048 ? -12'sd2048 : v[11:0];
+    endfunction
+    reg [1:0] hq_s = 0;
+    always @(posedge clk) begin
+        sb_v <= sc_v;
+        if (sc_v) begin
+            sb_pos <= sc_pos;
+            sb_re <= sat12(pm_re >>> 9);
+            sb_im <= sat12(pm_im >>> 9);
+            if (first_bin) begin
+                sb_off <= hq[hq_s][9:0];
+                sb_resync <= hq[hq_s][26];
+                hq_s <= hq_s + 1'd1;
+                if (!WITH_BUS) symbols <= hq[hq_s][25:14];
+            end
+        end
+    end
     reg [39:0] ag_acc = 0;
     reg dv_go = 0;
     reg [39:0] dv_num = 0, dv_den = 0;
@@ -433,7 +463,7 @@ module hdz_front (
     reg [5:0] bf_w = 0, bf_r = 0;
     wire bf_empty = bf_w == bf_r;
     wire [22:0] bf_head = bf[bf_r];
-    always @(posedge clk) if (bf_v) begin
+    always @(posedge clk) if (bf_v && WITH_BUS) begin
         bf[bf_w] <= bf_d;
         bf_w <= bf_w + 1'd1;
     end
