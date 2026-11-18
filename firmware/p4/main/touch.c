@@ -32,6 +32,25 @@ static esp_err_t write_reg8(uint16_t reg, uint8_t value)
     return i2c_master_transmit(s_dev, data, 3, 20);
 }
 
+static bool probe(void)
+{
+    for (size_t k = 0; k < sizeof ADDRESSES; ++k) {
+        if (i2c_master_probe(s_bus, ADDRESSES[k], 50) != ESP_OK) continue;
+        const i2c_device_config_t dev = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = ADDRESSES[k], .scl_speed_hz = 400000};
+        if (i2c_master_bus_add_device(s_bus, &dev, &s_dev) != ESP_OK) return false;
+        uint8_t id[4] = {0};
+        if (read_reg(REG_PRODUCT, id, 4) != ESP_OK) {
+            i2c_master_bus_rm_device(s_dev);
+            s_dev = NULL;
+            return false;
+        }
+        snprintf(s_status, sizeof s_status, "touch: GT%.4s at 0x%02X", (const char *)id, ADDRESSES[k]);
+        return true;
+    }
+    snprintf(s_status, sizeof s_status, "touch: no GT911 at 0x5D or 0x14");
+    return false;
+}
+
 bool touch_init(void)
 {
     gpio_reset_pin(PIN_RST);
@@ -48,22 +67,16 @@ bool touch_init(void)
         snprintf(s_status, sizeof s_status, "touch: no I2C bus");
         return false;
     }
-    for (size_t k = 0; k < sizeof ADDRESSES; ++k) {
-        if (i2c_master_probe(s_bus, ADDRESSES[k], 50) != ESP_OK) continue;
-        const i2c_device_config_t dev = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = ADDRESSES[k], .scl_speed_hz = 400000};
-        if (i2c_master_bus_add_device(s_bus, &dev, &s_dev) != ESP_OK) break;
-        uint8_t id[4] = {0};
-        if (read_reg(REG_PRODUCT, id, 4) != ESP_OK) break;
-        snprintf(s_status, sizeof s_status, "touch: GT%.4s at 0x%02X", (const char *)id, ADDRESSES[k]);
-        return true;
-    }
-    snprintf(s_status, sizeof s_status, "touch: no GT911 at 0x5D or 0x14");
-    return false;
+    return probe();
 }
 
 bool touch_read(bool *down, uint16_t *x, uint16_t *y)
 {
-    if (!s_dev) return false;
+    /* From cold the panel can come up after the P4 has looked for it: look again every second until it answers. */
+    static uint32_t s_retry;
+    if (!s_dev) {
+        if (!s_bus || ++s_retry % 50 || !probe()) return false;
+    }
     uint8_t status;
     if (read_reg(REG_STATUS, &status, 1) != ESP_OK) return false;
     /* Bit 7 says a new report is ready; until then the last one stands. */
