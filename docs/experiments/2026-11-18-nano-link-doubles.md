@@ -31,6 +31,12 @@ The Nano's HDZero spectra stream reached the P4 with 1-60 extra words in most sy
 
 Adopted for raw grabs: `fm_top` 6 (now in the Nano's flash) flips each lane's top bit in alternate words in raw and spectra modes, and the P4 (`iq.c`, `undouble`) drops the extras and undoes the flips after every grab, reporting `doubled=N`. The spectra stream at 40 MHz stays a development path.
 
+## PCLK drive, on hdz_top
+
+- PCLK at DRIVE=12 (data still 4): the count x 0x2d5b test went to 0 doubled and 0 lost in 400k, 1.4M and 4M words. DRIVE=24: no better.
+- Spectra still break at either drive, in bursts: of 482,206 stretches between idle words in one 1.4M grab, 910 had the wrong parity, none in the first 500k words and up to 156 per 100k later; another grab had 10, a third 203 clustered at its start. They hold runs of the same word three or four times, and words lost as well, so neither dropping exact repeats nor collapsing repeats inside the bad stretches puts symbols back together (604, 377 and 382 of about 920 the right length). The 40 MHz PLL didn't lose lock during these grabs and counted 40,000 a ms; the RTL, simulated on an analog capture, put out all 821 symbols the right length.
+- So spectra need the slower bus that stage B allows. `hdz_top` keeps PCLK at DRIVE=12; the event build (`fm_top` 6) stays at DRIVE=4 with the P4's clean-up, as verified.
+
 ## Next
 
 - The lasting fix for spectra is stage B: slots need about 7M words a second, which fits the 13.33 MHz PCLK that FM mode already runs without trouble.

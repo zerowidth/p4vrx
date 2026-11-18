@@ -64,10 +64,25 @@ def check(w):
     return syms
 
 
-def grab(words, edge=""):
+def unflip(w):
+    """Flips undone by the idle words alone, nothing dropped (for a clean link)."""
+    w = w.copy()
+    flip = 0
+    for i in range(len(w)):
+        if w[i] == 0x0181:
+            flip = 0
+        elif w[i] == 0x8101:
+            flip = 1
+        if flip:
+            w[i] ^= 0x8080
+        flip ^= 1
+    return w
+
+
+def grab(words, edge="", raw=False):
     from hdzwatch import Console, B64, keyvals
     con = Console()
-    reply = [l for l in con.cmd(f"iq grab {words} spectra hold {edge}", 15) if l.startswith(("ok grab", "err"))]
+    reply = [l for l in con.cmd(f"iq grab {words} spectra hold {edge}{' raw' if raw else ''}", 15) if l.startswith(("ok grab", "err"))]
     print(reply[0] if reply else "no reply", flush=True)
     if not reply or not reply[0].startswith("ok grab"):
         con.cmd("iq resume", 2)
@@ -89,13 +104,16 @@ def main():
     ap.add_argument("--out", default="captures/hdz")
     ap.add_argument("--file")
     ap.add_argument("--decode", action="store_true")
+    ap.add_argument("--raw", action="store_true", help="take the words as sampled and only undo the flips here")
     ap.add_argument("--edge", default="", help="pos or neg: the P4's sampling edge for this and later grabs")
     a = ap.parse_args()
     if a.file:
         path = pathlib.Path(a.file)
         w = np.fromfile(path, np.uint16)
     else:
-        w = grab(a.words, a.edge)
+        w = grab(a.words, a.edge, a.raw)
+        if a.raw:
+            w = unflip(w)
         path = HERE / a.out / time.strftime("spectra-%Y%m%d-%H%M%S.u16")
         path.parent.mkdir(parents=True, exist_ok=True)
         w.tofile(path)
