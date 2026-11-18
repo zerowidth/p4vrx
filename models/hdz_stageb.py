@@ -61,28 +61,48 @@ def rot(xr, xi, idx):
     return (xr * c - xi * s + 1024) >> 11, (xr * s + xi * c + 1024) >> 11
 
 
-def recip(m):
-    """2^28 / m for m >= 1, by a 9-bit mantissa table: returns (mantissa reciprocal, shift) with 2^28/m about
-    RECIP[mm] >> shift (or << -shift)."""
-    m = np.maximum(np.asarray(m, np.int64), 1)
-    e = np.maximum(np.frexp(m.astype(float))[1] - 9, 0)
-    mm = np.where(m >= 256, m >> e, m << np.maximum(8 - np.frexp(m.astype(float))[1] + 1, 0))
-    mm = np.clip(mm, 256, 511)
-    sh = e + 17 - 28
-    small = m < 256
-    sh = np.where(small, 17 - 28 - (8 - np.frexp(m.astype(float))[1] + 1), sh)
-    return RECIP[mm], sh
+def bitlen(m):
+    """Bits in each positive integer (a leading-zero count in the RTL)."""
+    return np.frexp(np.asarray(m, np.int64).astype(float))[1].astype(np.int64)
 
 
 def times_recip(v, m):
-    """v * 2^28 / m, integer."""
-    r, sh = recip(m)
-    p = v * r
+    """v * 2^28 / m: m's top 9 bits (256..511) index a table of 2^17 / mantissa, the rest is a shift."""
+    m = np.maximum(np.asarray(m, np.int64), 1)
+    bl = bitlen(m)
+    mm = np.where(bl >= 9, m >> np.maximum(bl - 9, 0), m << np.maximum(9 - bl, 0))
+    p = np.asarray(v, np.int64) * RECIP[mm]
+    sh = bl - 20
     return np.where(sh >= 0, p >> np.maximum(sh, 0), p << np.maximum(-sh, 0))
 
 
-def isqrt(v):
-    return np.sqrt(np.asarray(v, float)).astype(np.int64)
+ATAN = [int(round(np.arctan(2.0 ** -k) / (2 * np.pi) * (1 << 16))) for k in range(14)]
+
+
+def cordic(x, y):
+    """Vectoring CORDIC as the front end's: the angle in 2^-16 turns and the magnitude times 1.6468 (gain), the
+    input first shifted under 2^23 and the magnitude shifted back."""
+    x, y = int(x), int(y)
+    sh = 0
+    while max(abs(x), abs(y)) >= (1 << 23):
+        x, y, sh = x >> 1, y >> 1, sh + 1
+    z = 0
+    if x < 0:
+        x, y, z = -x, -y, 1 << 15
+    for k in range(14):
+        if y >= 0:
+            x, y, z = x + (y >> k), y - (x >> k), z + ATAN[k]
+        else:
+            x, y, z = x - (y >> k), y + (x >> k), z - ATAN[k]
+    return z & 0xFFFF, x << sh
+
+
+# pilot positions: they sum to 0 and their squares to 1,744,064, so the line fit is two constant multiplies
+SUM_X2 = int(np.sum(CONT * CONT))
+SLOPE_K = round((1 << 36) / SUM_X2)          # slope in 2^-32 turns a bin = (sum x ph) * SLOPE_K >> 20
+MEAN_K = round((1 << 16) / len(CONT))         # mean = sum * MEAN_K >> 16
+GAP_K = {g: round((1 << 16) / g) for g in np.unique(np.diff(CONT)).tolist()}
+CORDIC_GAIN_Q11 = round(2048 * 1.646760258)   # 2^11 times the CORDIC's gain: the pilots come out at 2048
 
 
 def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False):
@@ -125,7 +145,7 @@ def stage_b(fr, fi, gain_out, agcs, offs, starts, nd=409, verbose=False):
                 Zr, Zi, phi = np.zeros(N, np.int64), np.zeros(N, np.int64), 0
                 if out:
                     out[-1]["train"] = True
-            phi = (phi + F.cordic_angle(nr, ni)) & 0xFFFF
+            phi = (phi + cordic(nr, ni)[0]) & 0xFFFF
             rr, ri = rot(xr, xi, -(phi >> 6))
             Zr, Zi = Zr + rr, Zi + ri
             run += 1
@@ -184,22 +204,20 @@ def equalise(xr, xi, invr, invi):
     e1i = (xr * invi + xi * invr) >> 15
     idx = CONT + 512
     pr, pi = e1r[idx] * CONT_VALUE, e1i[idx] * CONT_VALUE
-    ph = np.array([F.cordic_angle(int(a), int(b)) for a, b in zip(pr, pi)], np.int64)   # 2^-16 turns
+    cv = [cordic(a, b) for a, b in zip(pr, pi)]
+    ph = np.array([c[0] for c in cv], np.int64)                    # 2^-16 turns
+    amp = np.array([c[1] for c in cv], np.int64)                   # |r| times the CORDIC gain
     ph = np.where(ph >= 32768, ph - 65536, ph)
     ph = np.concatenate([[ph[0]], ph[0] + np.cumsum(((np.diff(ph) + 32768) % 65536) - 32768)])   # unwrap
-    amp = isqrt(pr * pr + pi * pi)
-    # least squares line over the pilot positions, in 2^-16 turns
     x = CONT
-    xm = x.mean()
-    sxx = float(np.sum((x - xm) ** 2))
-    slope = int(round(np.sum((x - xm) * (ph - ph.mean())) * 65536 / sxx))          # 2^-32 turns a bin
-    inter = int(ph.mean()) - ((slope * int(round(xm))) >> 16)
+    slope = (int(np.sum(x * ph)) * SLOPE_K) >> 20                   # 2^-32 turns a bin
+    inter = (int(np.sum(ph)) * MEAN_K) >> 16                        # the pilots' x sum to 0
     res = ph - (inter + ((slope * x) >> 16))
     theta = inter + ((slope * B) >> 16) + interp(B, x, res)
     a_k = np.maximum(interp(B, x, amp), 1)
-    # turn by -theta, scale by 2^11 / a_k (so pilots come to 2048)
+    # turn by -theta, scale by 2^11 x gain / a_k: the pilots come to 2048
     rr, ri = rot(e1r, e1i, -(theta >> 6))
-    g = times_recip(np.full(N, 1 << 11, np.int64), a_k) >> 17
+    g = times_recip(np.full(N, CORDIC_GAIN_Q11, np.int64), a_k) >> 17
     return (rr * g) >> 11, (ri * g) >> 11
 
 
@@ -213,20 +231,23 @@ def interp(k, xp, fp):
             out[n] = fp[-1]
         else:
             p = np.searchsorted(xp, kk) - 1
-            out[n] = fp[p] + ((fp[p + 1] - fp[p]) * (kk - xp[p])) // (xp[p + 1] - xp[p])
+            out[n] = fp[p] + (((fp[p + 1] - fp[p]) * (kk - xp[p]) * GAP_K[int(xp[p + 1] - xp[p])]) >> 16)
     return out
 
 
 def boost(er, ei, j):
     """The first frame's scattered-pilot class boosts, as hdzrx's scattered_offset_d0, with |re| + |im|."""
     mag = np.abs(er) + np.abs(ei)
-    sel = (np.abs(B) < 300) & ~IS_CONT & ~((B >= -11) & (B <= 3))
-    cm = np.array([mag[sel & (B % 32 == c)].mean() for c in (4, 12, 20, 28)])
+    cm = np.array([(int(mag[BOOST_SEL[c]].sum()) * BOOST_K[c]) >> 16 for c in range(4)], np.int64)
     s = np.zeros(4, np.int64)
     for c0 in range(4):
         c = ((4 + 8 * c0 - 8 * j) % 32) // 8
-        s[c0] = int(cm[c] - (cm.sum() - cm[c]) / 3)
+        s[c0] = cm[c] - (((int(cm.sum()) - int(cm[c])) * 21845) >> 16)
     return s
+
+
+BOOST_SEL = [(np.abs(B) < 300) & ~IS_CONT & ~((B >= -11) & (B <= 3)) & (B % 32 == c) for c in (4, 12, 20, 28)]
+BOOST_K = [round((1 << 16) / int(m.sum())) for m in BOOST_SEL]
 
 
 def track(er, ei, wr, wi, off):
