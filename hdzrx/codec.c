@@ -58,8 +58,11 @@ static const uint8_t HEAD[64][2] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 
 static const uint8_t G3_PAIRS[16][2] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {0, 3}, {3, 0}, {1, 3}, {3, 1},
                                         {0, 4}, {4, 0}, {1, 4}, {4, 1}, {2, 4}, {4, 2}, {2, 0}, {4, 4}};
 
-static const float LUMA_STEP[7] = {0, 4.1f, 8.2f, 4.1f, 4.1f, 4.1f / 1.42f, 4.1f / 1.42f};
-static const float CHROMA_STEP[8] = {12.2f, 8.4f, 8.4f, 8.4f, 4.1f, 4.1f, 4.1f, 4.1f};
+/* The quantiser steps, times 4 (the IDCT takes Q2 coefficients, which keeps its sums in 32 bits) in Q8. */
+#define STEP(x) ((int32_t)((x) * 1024.0f + 0.5f))
+static const int32_t LUMA_STEP[7] = {0, STEP(4.1f), STEP(8.2f), STEP(4.1f), STEP(4.1f), STEP(4.1f / 1.42f), STEP(4.1f / 1.42f)};
+static const int32_t CHROMA_STEP[8] = {STEP(12.2f), STEP(8.4f), STEP(8.4f), STEP(8.4f), STEP(4.1f), STEP(4.1f), STEP(4.1f), STEP(4.1f)};
+static inline int32_t scaled(int v, int32_t step, int shift) { return (v * step * (1 << shift) + 128) >> 8; }
 
 /* Fields MSB first; bits past the block's end read as 0 (the cut rule, section 8.4). */
 typedef struct {
@@ -89,9 +92,9 @@ static void group(bits_t *r, const int *widths, int n, int *vals)
     for (int i = 0; i < n; ++i) vals[i] = (signs[i] ? -1 : 1) * rd(r, widths[i]);
 }
 
-static void luma_coeffs(bits_t *r, float X[8][8])
+static void luma_coeffs(bits_t *r, int32_t X[8][8])
 {
-    memset(X, 0, 64 * sizeof(float));
+    memset(X, 0, 64 * sizeof(int32_t));
     int h = rd(r, 6), d = HEAD[h][0], w = HEAD[h][1];
     int w2 = rd(r, 3);
     int g3 = rd(r, 4), wa = G3_PAIRS[g3][0], wb = G3_PAIRS[g3][1];
@@ -115,14 +118,14 @@ static void luma_coeffs(bits_t *r, float X[8][8])
         group(r, groups[g - 1].widths, groups[g - 1].n, vals);
         for (int i = 0; i < groups[g - 1].n; ++i) {
             const uint8_t *zz = ZIGZAG[groups[g - 1].z0 + i];
-            X[zz[0]][zz[1]] = vals[i] * LUMA_STEP[g] * (float)(1 << shift);
+            X[zz[0]][zz[1]] = scaled(vals[i], LUMA_STEP[g], shift);
         }
     }
 }
 
-static void chroma_coeffs(bits_t *r, float X[8][8])
+static void chroma_coeffs(bits_t *r, int32_t X[8][8])
 {
-    memset(X, 0, 64 * sizeof(float));
+    memset(X, 0, 64 * sizeof(int32_t));
     int h = rd(r, 5), d = HEAD[h][0], w = HEAD[h][1];
     int w2 = rd(r, 3);
     rd(r, 2); /* bits 8-9: not needed to decode (section 9.4) */
@@ -134,30 +137,57 @@ static void chroma_coeffs(bits_t *r, float X[8][8])
         group(r, w4, 4, vals + 4);
         n = 8;
     }
-    for (int z = 0; z < n; ++z) X[ZIGZAG[z][0]][ZIGZAG[z][1]] = vals[z] * CHROMA_STEP[z];
+    for (int z = 0; z < n; ++z) X[ZIGZAG[z][0]][ZIGZAG[z][1]] = scaled(vals[z], CHROMA_STEP[z], 0);
 }
 
-static float s_cos[8][8];
+/* The orthonormal 8x8 IDCT (scipy idctn norm="ortho", JPEG's) in integers, libjpeg's jidctint: Q2 coefficients
+ * in, rounded output plus `bias` into a plane of `stride`. Within a unit of the float transform; columns and rows
+ * with no AC terms take the shortcut, and most here have none. */
+#define CB 13
+#define P1 2
+#define DESCALE(x, n) (((x) + (1 << ((n) - 1))) >> (n))
+#define IDCT_1D(i0, i1, i2, i3, i4, i5, i6, i7)                                                                       \
+    int32_t z1 = ((i2) + (i6)) * 4433, t2 = z1 - (i6) * 15137, t3 = z1 + (i2) * 6270;                                \
+    int32_t t0 = ((i0) + (i4)) * (1 << CB), t1 = ((i0) - (i4)) * (1 << CB);                                          \
+    int32_t a10 = t0 + t3, a13 = t0 - t3, a11 = t1 + t2, a12 = t1 - t2;                                              \
+    int32_t o0 = (i7), o1 = (i5), o2 = (i3), o3 = (i1);                                                               \
+    int32_t y1 = o0 + o3, y2 = o1 + o2, y3 = o0 + o2, y4 = o1 + o3, y5 = (y3 + y4) * 9633;                            \
+    o0 *= 2446, o1 *= 16819, o2 *= 25172, o3 *= 12299;                                                                \
+    y1 *= -7373, y2 *= -20995, y3 = y3 * -16069 + y5, y4 = y4 * -3196 + y5;                                           \
+    o0 += y1 + y3, o1 += y2 + y4, o2 += y2 + y3, o3 += y1 + y4;
 
-/* scipy idctn(X, norm="ortho") on 8x8, rounded, plus `bias`, into a plane of `stride`. */
-static void idct(float X[8][8], int16_t *out, int stride, float bias)
+static void idct(int32_t X[8][8], int16_t *out, int stride, int bias)
 {
-    if (s_cos[0][0] == 0)
-        for (int u = 0; u < 8; ++u)
-            for (int x = 0; x < 8; ++x) s_cos[u][x] = (float)((u ? sqrt(2.0 / 8) : sqrt(1.0 / 8)) * cos(M_PI * (2 * x + 1) * u / 16));
-    float t[8][8];
-    for (int u = 0; u < 8; ++u)
-        for (int x = 0; x < 8; ++x) {
-            float s = 0;
-            for (int v = 0; v < 8; ++v) s += X[u][v] * s_cos[v][x];
-            t[u][x] = s;
+    int32_t ws[8][8];
+    for (int c = 0; c < 8; ++c) {
+        if (!(X[1][c] | X[2][c] | X[3][c] | X[4][c] | X[5][c] | X[6][c] | X[7][c])) {
+            int32_t dc = X[0][c] * (1 << P1);
+            for (int r = 0; r < 8; ++r) ws[r][c] = dc;
+            continue;
         }
-    for (int y = 0; y < 8; ++y)
-        for (int x = 0; x < 8; ++x) {
-            float s = 0;
-            for (int u = 0; u < 8; ++u) s += t[u][x] * s_cos[u][y];
-            out[y * stride + x] = (int16_t)lrintf(s + bias);
+        IDCT_1D(X[0][c], X[1][c], X[2][c], X[3][c], X[4][c], X[5][c], X[6][c], X[7][c])
+        const int n = CB - P1;
+        ws[0][c] = DESCALE(a10 + o3, n), ws[7][c] = DESCALE(a10 - o3, n);
+        ws[1][c] = DESCALE(a11 + o2, n), ws[6][c] = DESCALE(a11 - o2, n);
+        ws[2][c] = DESCALE(a12 + o1, n), ws[5][c] = DESCALE(a12 - o1, n);
+        ws[3][c] = DESCALE(a13 + o0, n), ws[4][c] = DESCALE(a13 - o0, n);
+    }
+    /* rows out: the 1/8 of the 2-D transform and the coefficients' Q2, 3 + 2 bits */
+    const int n = CB + P1 + 5;
+    for (int y = 0; y < 8; ++y) {
+        const int32_t *w = ws[y];
+        int16_t *o = out + y * stride;
+        if (!(w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7])) {
+            int16_t v = (int16_t)(DESCALE(w[0], P1 + 5) + bias);
+            for (int x = 0; x < 8; ++x) o[x] = v;
+            continue;
         }
+        IDCT_1D(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7])
+        o[0] = (int16_t)(DESCALE(a10 + o3, n) + bias), o[7] = (int16_t)(DESCALE(a10 - o3, n) + bias);
+        o[1] = (int16_t)(DESCALE(a11 + o2, n) + bias), o[6] = (int16_t)(DESCALE(a11 - o2, n) + bias);
+        o[2] = (int16_t)(DESCALE(a12 + o1, n) + bias), o[5] = (int16_t)(DESCALE(a12 - o1, n) + bias);
+        o[3] = (int16_t)(DESCALE(a13 + o0, n) + bias), o[4] = (int16_t)(DESCALE(a13 - o0, n) + bias);
+    }
 }
 
 /* Records with a luma header slot on a noisy bin are concealed with the record above, as hdzrx does: the picture
@@ -172,7 +202,7 @@ int hz_decode_picture(const hz_mode *m, const uint8_t *slots, int nslots, int co
     memset(Cb, 0, (size_t)CW * H * 2);
     memset(Cr, 0, (size_t)CW * H * 2);
     bits_t r;
-    float X[8][8];
+    int32_t X[8][8];
     for (int row = 0; row < m->rows; ++row)
         for (int col = 0; col < m->cols; ++col) {
             int s0 = rec * (m->cols * row + col);
