@@ -53,7 +53,9 @@ int hz_slot_symbols(const uint16_t *w, size_t n, hz_slot_sym *sym, int max, uint
 int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *info, hz_frame_cb cb, void *ctx)
 {
     memset(info, 0, sizeof *info);
-    int max = (int)(n / 2) + 1;
+    /* one header word a symbol: count them first, since n / 2 would ask the P4 for megabytes */
+    int max = 1;
+    for (size_t i = 0; i < n; ++i) max += lanes14(w[i]) >> 12 == 3;
     hz_slot_sym *sym = malloc((size_t)max * sizeof *sym);
     size_t cap = n * 3;
     uint8_t *all = o->alloc ? o->alloc(cap) : malloc(cap);
