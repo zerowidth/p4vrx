@@ -11,6 +11,7 @@
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
@@ -267,8 +268,114 @@ static void bench(const hz_frame *f)
     heap_caps_free(slots), heap_caps_free(strip);
 }
 
+/* The JPEG pipeline: the cores re-code a frame into one of two buffers while a task of its own has the engine decode
+ * the other to 4:2:0, the PPA put it into the panel's frame, and the LCD show it. */
+#define JBUFS 2
+static jpeg_decoder_handle_t s_jdec;
+static ppa_client_handle_t s_jppa;
+static uint8_t *s_jin[JBUFS], *s_jout;
+static size_t s_jin_cap, s_jout_cap, s_jlen[JBUFS];
+static const hz_mode *s_jmode[JBUFS];
+static QueueHandle_t s_jfull, s_jfree;
+static volatile int s_jshown;
+
+static void jpeg_show_task(void *arg)
+{
+    for (;;) {
+        int k;
+        xQueueReceive(s_jfull, &k, portMAX_DELAY);
+        const jpeg_decode_cfg_t yuv = {.output_format = JPEG_DECODE_OUT_FORMAT_YUV420};
+        uint32_t got = 0;
+        const int W = 16 * s_jmode[k]->cols, H = 8 * s_jmode[k]->rows;
+        if (jpeg_decoder_process(s_jdec, &yuv, s_jin[k], (uint32_t)s_jlen[k], s_jout, (uint32_t)s_jout_cap, &got) == ESP_OK) {
+            const ppa_srm_oper_config_t srm = {
+                .in = {.buffer = s_jout, .pic_w = W, .pic_h = H, .block_w = W, .block_h = H, .srm_cm = PPA_SRM_COLOR_MODE_YUV420},
+                .out = {.buffer = s_frame[s_wr], .buffer_size = 720 * 480 * 3 / 2, .pic_w = 720, .pic_h = 480, .block_offset_y = 60,
+                        .srm_cm = PPA_SRM_COLOR_MODE_YUV420},
+                .scale_x = 720.0f / W, .scale_y = 360.0f / H, .mode = PPA_TRANS_MODE_BLOCKING};
+            if (ppa_do_scale_rotate_mirror(s_jppa, &srm) == ESP_OK) lcd_still(s_frame[s_wr]), s_wr ^= 1, ++s_jshown;
+        }
+        xQueueSend(s_jfree, &k, portMAX_DELAY);
+    }
+}
+
+static bool jpeg_ready(void)
+{
+    if (s_jfull) return true;
+    if (!frames_ready()) return false;
+    const jpeg_decode_engine_cfg_t ec = {.timeout_ms = 500};
+    const ppa_client_config_t pc = {.oper_type = PPA_OPERATION_SRM};
+    if (jpeg_new_decoder_engine(&ec, &s_jdec) != ESP_OK || ppa_register_client(&pc, &s_jppa) != ESP_OK) return false;
+    const jpeg_decode_memory_alloc_cfg_t ic = {.buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER};
+    const jpeg_decode_memory_alloc_cfg_t oc = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
+    for (int k = 0; k < JBUFS; ++k)
+        if (!(s_jin[k] = jpeg_alloc_decoder_mem(512 * 1024, &ic, &s_jin_cap))) return false;
+    if (!(s_jout = jpeg_alloc_decoder_mem(1280 * 720 * 3 / 2, &oc, &s_jout_cap))) return false;
+    s_jfree = xQueueCreate(JBUFS, sizeof(int));
+    for (int k = 0; k < JBUFS; ++k) xQueueSend(s_jfree, &k, 0);
+    s_jfull = xQueueCreate(JBUFS, sizeof(int));
+    xTaskCreatePinnedToCore(jpeg_show_task, "hdz_show", 4096, NULL, 8, NULL, 0);
+    return true;
+}
+
+/* Re-codes a frame into a free buffer and queues it for the panel; false if it didn't fit. */
+static bool jpeg_frame(const hz_mode *m, const uint8_t *slots, int nslots)
+{
+    uint8_t q[64];
+    q[0] = 1;
+    for (int k = 1; k < 64; ++k) q[k] = (uint8_t)(s_jpeg ? s_jpeg : 2);
+    int k;
+    xQueueReceive(s_jfree, &k, portMAX_DELAY);
+    const hz_opts jo = {.both = both};
+    s_jlen[k] = hz_jpeg_frame(m, slots, nslots, 1, q, q, s_jin[k], s_jin_cap, &jo);
+    s_jmode[k] = m;
+    if (s_jlen[k] > s_jin_cap) {
+        xQueueSend(s_jfree, &k, 0);
+        return false;
+    }
+    xQueueSend(s_jfull, &k, portMAX_DELAY);
+    return true;
+}
+
+/* loop=N: each frame's slots kept, then all re-coded and shown N times over, for the pipeline's rate */
+#define LOOP_FRAMES 4
+static int s_loop, s_ncached;
+static uint8_t *s_cached[LOOP_FRAMES];
+static int s_cached_n[LOOP_FRAMES];
+static const hz_mode *s_cached_m[LOOP_FRAMES];
+
+static void play_loop(void)
+{
+    if (!s_ncached || !jpeg_ready()) {
+        say("err play: no frames or no JPEG pipeline\n");
+        return;
+    }
+    int shown0 = s_jshown, n = 0;
+    int64_t t0 = esp_timer_get_time();
+    for (int r = 0; r < s_loop; ++r)
+        for (int i = 0; i < s_ncached; ++i) n += jpeg_frame(s_cached_m[i], s_cached[i], s_cached_n[i]);
+    /* the last ones through the engine */
+    for (int k = 0; k < JBUFS; ++k) {
+        int b;
+        xQueueReceive(s_jfree, &b, pdMS_TO_TICKS(500));
+        xQueueSend(s_jfree, &b, 0);
+    }
+    int64_t dt = esp_timer_get_time() - t0;
+    say("play: %d frames re-coded, %d shown in %lld ms: %.1f fps\n", n, s_jshown - shown0, dt / 1000, (s_jshown - shown0) * 1e6 / dt);
+    for (int i = 0; i < s_ncached; ++i) heap_caps_free(s_cached[i]);
+    s_ncached = 0;
+}
+
 static void on_frame(void *ctx, const hz_frame *f)
 {
+    if (s_loop && f->slots && s_ncached < LOOP_FRAMES) {
+        uint8_t *c = heap_caps_malloc((size_t)f->nslots, MALLOC_CAP_SPIRAM);
+        if (c) {
+            memcpy(c, f->slots, (size_t)f->nslots);
+            s_cached[s_ncached] = c, s_cached_n[s_ncached] = f->nslots, s_cached_m[s_ncached++] = f->mode;
+        }
+        return;
+    }
     if (s_bench && f->index == 0) bench(f);
     if (s_jpeg) jpeg_spike(f);
     if (s_show && f->index == 0 && !s_jpeg) {
@@ -301,7 +408,7 @@ static void run(int frames, size_t window, int conceal)
     if (n > window) n = window;
     size_t used = ((const uint8_t *)raw - buf) + (n * 2 + 127) / 128 * 128;
     hz_opts o = {.dump = dump, .want = want, .alloc = alloc, .alloc_fast = s_words == IQ_SLOTS ? alloc_strip : alloc_fast, .release = heap_caps_free, .now_us = now_us, .yield = yield, .both = both,
-                 .row_out = frames_ready() ? row_out : NULL, .half = s_half, .no_picture = s_jpeg != 0,
+                 .row_out = frames_ready() ? row_out : NULL, .half = s_half, .no_picture = s_jpeg || s_loop,
                  .max_frames = frames, .no_conceal = !conceal,
                  .mode = s_mode[0] ? s_mode : NULL, .ref_runs = s_ref_runs, .no_gap = s_no_gap, .force = s_force};
     if (used < cap) o.y_buf = (hz_cf *)(buf + used), o.y_cap = (cap - used) / sizeof(hz_cf);
@@ -313,6 +420,7 @@ static void run(int frames, size_t window, int conceal)
     /* words: the Nano's per-symbol spectra (NANO_HDZ) or stage B's slots rather than raw I/Q */
     int got = s_words == IQ_SLOTS ? hz_receive_slots(raw, n, &o, &info, on_frame, NULL)
             : s_words ? hz_receive_symbols((uint16_t *)raw, n, &o, &info, on_frame, NULL) : hz_receive(raw, n, 40e6, &o, &info, on_frame, NULL);
+    if (s_loop && got > 0) play_loop();
     iq_buffer_hold(false);
     iq_resume_decoder();
     int64_t total = esp_timer_get_time() - t0;
@@ -389,7 +497,7 @@ bool hdzdec_command(int argc, char **argv)
     s_dump = "";
     s_show = true;
     s_mode[0] = 0;
-    s_ref_runs = s_no_gap = s_force = s_words = s_bench = s_half = s_jpeg = 0;
+    s_ref_runs = s_no_gap = s_force = s_words = s_bench = s_half = s_jpeg = s_loop = 0;
     for (int i = first; i < argc; ++i) {
         if (!strncmp(argv[i], "frames=", 7)) frames = atoi(argv[i] + 7);
         else if (!strncmp(argv[i], "window=", 7)) window = strtoul(argv[i] + 7, NULL, 10);
@@ -404,6 +512,7 @@ bool hdzdec_command(int argc, char **argv)
         else if (!strncmp(argv[i], "bench=", 6)) s_bench = atoi(argv[i] + 6);
         else if (!strncmp(argv[i], "half=", 5)) s_half = atoi(argv[i] + 5);
         else if (!strncmp(argv[i], "jpeg=", 5)) s_jpeg = atoi(argv[i] + 5);
+        else if (!strncmp(argv[i], "loop=", 5)) s_loop = atoi(argv[i] + 5);
         else if (!strncmp(argv[i], "src=", 4)) s_words = !strcmp(argv[i] + 4, "nano") ? IQ_SPECTRA : !strcmp(argv[i] + 4, "slots") ? IQ_SLOTS : IQ_RAW;
     }
     if (strcmp(sub, "decode")) {
