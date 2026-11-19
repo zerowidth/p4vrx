@@ -4,7 +4,7 @@ INTER = ENV["INTER_TTF"] ||
 # Font Awesome Free as `brew install --cask font-fontawesome` installs it (the desktop release's folder).
 FONTAWESOME = ENV["FONTAWESOME_DIR"] ||
               Dir["/opt/homebrew/Caskroom/font-fontawesome/*/fontawesome-free-*-desktop"].max_by { |p| Gem::Version.new(p[%r{font-fontawesome/([^/]+)/}, 1]) rescue Gem::Version.new("0") }
-UI_ICONS = %w[brands/usb desktop slash hand-pointer circle sd-card bars table-cells grip chart-area].join(",")
+UI_ICONS = %w[brands/usb desktop slash hand-pointer circle sd-card bars table-cells grip tower-broadcast].join(",")
 UI_SOURCES = %w[ui/src/ui.c ui/src/canvas.c ui/fonts/inter.c ui/fonts/icons.c ui/fonts/pause.c ui/sim/sim.c ui/sim/libc.c].freeze
 UI_WASM = "ui/build/ui.wasm"
 UI_PORT = ENV.fetch("PORT", "8790")

@@ -477,7 +477,7 @@ void ui_draw(canvas_t *c)
         for (int b = 0; b < BAND_COUNT; ++b)
             text_in(c, ox, &list[b], &font_medium, BAND_NAMES[b], b == s_pick_band ? FG : b == band ? CURRENT_EDGE : DIM);
         const button_t *v = &list[BAND_COUNT];
-        canvas_icon(c, &icons_36, ICON_CHART_AREA, v->x + (v->w - icons_36.w) / 2, v->y + (v->h - icons_36.h) / 2, DIM);
+        canvas_icon(c, &icons_36, ICON_TOWER_BROADCAST, v->x + (v->w - icons_36.w) / 2, v->y + (v->h - icons_36.h) / 2, DIM);
         for (int i = BAND_COUNT + 1; i < n; ++i) {
             number_in(c, ox, &list[i], list[i].id - BUTTON_CHANNEL, is_current(list[i].id) ? FG : DIM);
             draw_history_in(c, ox, &list[i]);
