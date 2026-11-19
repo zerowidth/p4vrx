@@ -186,7 +186,9 @@ static bool touch_locked(void)
 #define SPEC_MHZ1 5958
 #define SPEC_L_SHIFT 300
 #define SPEC_AXIS_H 44
-#define SPEC_ROW_H ((UI_H - SPEC_AXIS_H - 6) / BAND_COUNT)
+/* L gets its own axis under the other bands, labelled with its own frequencies. */
+#define SPEC_L_AXIS_H 40
+#define SPEC_ROW_H ((UI_H - SPEC_AXIS_H - SPEC_L_AXIS_H - 6) / BAND_COUNT)
 /* A channel's bump reaches SPEC_HALF_MHZ either side of its centre, about an analog signal's occupied width. */
 #define SPEC_HALF_MHZ 17
 
@@ -202,7 +204,7 @@ static int spec_x(int mhz)
 
 static int spec_row_y(int band)
 {
-    return SPEC_AXIS_H + band * SPEC_ROW_H;
+    return SPEC_AXIS_H + band * SPEC_ROW_H + (BANDS[band] == 'L' ? SPEC_L_AXIS_H : 0);
 }
 
 #define ROWS_BAND_H 80
@@ -397,13 +399,12 @@ static uint16_t mix(uint16_t a, uint16_t b, float t)
     return (uint16_t)(r << 11 | g << 5 | bl);
 }
 
-/* A level's colour on a heat ramp, as spectrum analysers draw it: slate for noise through teal, green and amber to
- * red for a transmitter close by. */
+/* A level's colour on matplotlib's viridis, from deep purple for noise to yellow for a transmitter close by. */
 static uint16_t heat(float f)
 {
-    static const uint16_t ramp[] = {RGB565(0x3a, 0x44, 0x5c), RGB565(0x1f, 0x9e, 0xb0), RGB565(0x4c, 0xc9, 0x6a),
-                                    RGB565(0xf0, 0xc0, 0x3a), RGB565(0xf0, 0x5a, 0x3c)};
-    float x = f < 0.12f ? 0 : (f - 0.12f) / 0.88f * 4;
+    static const uint16_t ramp[] = {RGB565(0x44, 0x01, 0x54), RGB565(0x3b, 0x52, 0x8b), RGB565(0x21, 0x91, 0x8c),
+                                    RGB565(0x5e, 0xc9, 0x62), RGB565(0xfd, 0xe7, 0x25)};
+    float x = f * 4;
     int i = x >= 4 ? 3 : (int)x;
     return mix(ramp[i], ramp[i + 1], x - i);
 }
@@ -426,9 +427,9 @@ static float clampf(float v)
     return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
-/* Fills a bump of height h, antialiased: each pixel's cover from four samples across it. The colour fades from
- * dim at the floor to full at the top. */
-static void fill_bump(canvas_t *c, float cx, int base, float half, float h, uint16_t color, int alpha)
+/* Fills a bump of height h, antialiased: each pixel's cover from four samples across it. With fade, the colour
+ * darkens toward the floor. */
+static void fill_bump(canvas_t *c, float cx, int base, float half, float h, uint16_t color, int alpha, bool fade)
 {
     if (h <= 0) return;
     for (int px = (int)(cx - half); px <= (int)(cx + half) + 1; ++px) {
@@ -438,7 +439,7 @@ static void fill_bump(canvas_t *c, float cx, int base, float half, float h, uint
             float lo = base - 1 - py, cover = 0;
             for (int s = 0; s < 4; ++s) cover += clampf(hs[s] - lo);
             if (cover <= 0) continue;
-            uint16_t shade = mix(BG, color, 0.35f + 0.65f * clampf((lo + 1) / h));
+            uint16_t shade = fade ? mix(BG, color, 0.35f + 0.65f * clampf((lo + 1) / h)) : color;
             canvas_blend(c, px, py, shade, (int)(cover / 4 * alpha));
         }
     }
@@ -463,12 +464,16 @@ static void draw_spectrum(canvas_t *c, const button_t *list, int n)
 {
     float half = (float)SPEC_HALF_MHZ * SPEC_W / (SPEC_MHZ1 - SPEC_MHZ0);
     int tuned = band_of(s_state.channel);
+    int l_top = spec_row_y(BAND_COUNT - 1);
     for (int mhz = 5650; mhz <= SPEC_MHZ1; mhz += 50) {
         int x = spec_x(mhz);
         char text[6];
         format_uint(text, (unsigned)mhz);
-        canvas_fill(c, x, SPEC_AXIS_H - 4, 1, UI_H - SPEC_AXIS_H, GRID);
+        canvas_fill(c, x, SPEC_AXIS_H - 4, 1, l_top - SPEC_L_AXIS_H - SPEC_AXIS_H + 4, GRID);
         canvas_text(c, &font_small, x - canvas_text_width(&font_small, text) / 2, SPEC_AXIS_H - 8, text, DIM);
+        format_uint(text, (unsigned)(mhz - SPEC_L_SHIFT));
+        canvas_fill(c, x, l_top - 4, 1, UI_H - l_top + 4, GRID);
+        canvas_text(c, &font_small, x - canvas_text_width(&font_small, text) / 2, l_top - 8, text, DIM);
     }
     for (int b = 0; b < BAND_COUNT; ++b) {
         int y = spec_row_y(b), base = y + SPEC_ROW_H - 2;
@@ -481,7 +486,7 @@ static void draw_spectrum(canvas_t *c, const button_t *list, int n)
             float x = spec_x(spec_mhz(b, i));
             if (is_current(btn->id)) current = i;
             bool held = s_down && s_on_button && s_down_id == btn->id;
-            fill_bump(c, x, base, half, full, held ? BUTTON_PRESSED : current == i ? BUTTON_CURRENT : BUTTON, 255);
+            fill_bump(c, x, base, half, full, held ? BUTTON_PRESSED : current == i ? BUTTON_CURRENT : BUTTON, 255, true);
         }
         for (int i = 0; i < 8; ++i) stroke_bump(c, spec_x(spec_mhz(b, i)), base, half, full, 1, BUTTON_EDGE);
         /* Fills translucent, so a neighbour's signal shows through where the two overlap. */
@@ -489,23 +494,18 @@ static void draw_spectrum(canvas_t *c, const button_t *list, int n)
             int ch = b * 8 + i;
             float now = level_frac(recent_level(ch, 1000 / HISTORY_MS)), peak = level_frac(recent_level(ch, CH_HISTORY));
             float x = spec_x(spec_mhz(b, i));
-            fill_bump(c, x, base, half, full * now, heat(now), 220);
+            fill_bump(c, x, base, half, full * now, heat(now), 220, false);
             if (peak > 0.25f && peak > now + 0.03f) stroke_bump(c, x, base, half, full * peak, 1, DIM);
         }
         if (current >= 0) stroke_bump(c, spec_x(spec_mhz(b, current)), base, half, full, 2, CURRENT_EDGE);
         for (int i = 0; i < 8; ++i) {
             int x = spec_x(spec_mhz(b, i));
             char num[2] = {(char)('1' + i), '\0'};
-            canvas_text(c, &font_small, x - canvas_text_width(&font_small, num) / 2, base - 6, num, i == current ? FG : DIM);
+            /* Dark on viridis's light end, where grey would vanish. */
+            bool light = level_frac(recent_level(b * 8 + i, 1000 / HISTORY_MS)) >= 0.55f;
+            canvas_text(c, &font_small, x - canvas_text_width(&font_small, num) / 2, base - 6, num,
+                        light ? BG : i == current ? FG : DIM);
         }
-    }
-    /* L's own frequencies, over its row since it sits SPEC_L_SHIFT below the axis at the top. */
-    for (int mhz = 5650; mhz <= SPEC_MHZ1; mhz += 50) {
-        char text[6];
-        format_uint(text, (unsigned)(mhz - SPEC_L_SHIFT));
-        int x = spec_x(mhz) + 4;
-        if (x + canvas_text_width(&font_small, text) < UI_W)
-            canvas_text(c, &font_small, x, spec_row_y(BAND_COUNT - 1) + font_small.ascent + 2, text, DIM);
     }
 }
 
