@@ -252,13 +252,13 @@ static bool is_current(int id)
     return id >= BUTTON_CHANNEL && band >= 0 && n >= 0 && id == BUTTON_CHANNEL + band * 8 + n;
 }
 
-/* A button: a border with a fill inside, brighter while held, blue for the current channel. */
+/* A button: an outline, blue for the current channel, filled only while held. */
 static void draw_button(canvas_t *c, int ox, const button_t *b)
 {
     bool held = s_down && s_on_button && s_down_id == b->id, current = is_current(b->id);
     canvas_round_rect(c, b->x - ox, b->y, b->w, b->h, RADIUS, current ? CURRENT_EDGE : BUTTON_EDGE);
     canvas_round_rect(c, b->x - ox + EDGE, b->y + EDGE, b->w - 2 * EDGE, b->h - 2 * EDGE, RADIUS - EDGE,
-                      held ? BUTTON_PRESSED : current ? BUTTON_CURRENT : BUTTON);
+                      held ? BUTTON_PRESSED : BG);
 }
 
 /* A channel button's history: bars along its foot, oldest on the left, each column the strongest reading of its
