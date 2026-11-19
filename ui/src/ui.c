@@ -23,11 +23,10 @@
 #define LEVEL_FULL 55
 #define RADIUS 12
 #define EDGE 2
-/* The signal history: a bar every HISTORY_MS, BAR_W wide with a pixel between. */
+/* The signal history: a sample every HISTORY_MS. */
 #define HISTORY_MS 200
-#define HISTORY_BAR_W 2
 #define REDRAW_TICKS 1
-#define HISTORY 48
+#define HISTORY 60
 
 static const char BANDS[] = "RABEFL";
 static const char *const BAND_NAMES[] = {"R", "A", "B", "E", "F", "L"};
@@ -293,24 +292,31 @@ static int spark_h(const button_t *b)
     return b->h / 2;
 }
 
-static void draw_history_in(canvas_t *c, int ox, const button_t *b)
+/* A level history as a graph in the box (x, y, w, h): oldest on the left, each pixel column the strongest sample of
+ * its slice of time, coloured by strength. Samples are levels when raw, else percent; -128 is unread, 0 nothing. */
+static void draw_levels(canvas_t *c, int x, int y, int w, int h, const int8_t *ring, int len, int head, bool raw)
 {
-    const int8_t *h = s_ch_history[b->id - BUTTON_CHANNEL];
-    int x0 = b->x - ox + 7, w = b->w - 14, sh = spark_h(b), y1 = b->y + b->h - 7;
-    canvas_fill(c, x0, y1 - 1, w, 1, FAINT);
+    canvas_fill(c, x, y + h - 1, w, 1, FAINT);
     for (int col = 0; col < w; ++col) {
-        /* Column col covers samples from oldest to newest across the width. */
-        int from = col * CH_HISTORY / w, to = (col + 1) * CH_HISTORY / w;
-        int best = -128;
+        int from = col * len / w, to = (col + 1) * len / w, best = -128;
         for (int k = from; k < (to > from ? to : from + 1); ++k) {
-            int v = h[(s_ch_head + k) % CH_HISTORY];
+            int v = ring[(head + k) % len];
             if (v > best) best = v;
         }
         if (best == -128) continue;
-        int bar = (best - SPARK_FLOOR) * (sh - 1) / (SPARK_TOP - SPARK_FLOOR);
-        bar = bar < 1 ? 1 : bar > sh - 1 ? sh - 1 : bar;
-        canvas_fill(c, x0 + col, y1 - 1 - bar, 1, bar, heat(level_frac(best)));
+        float f = raw ? level_frac(best) : best / 100.0f;
+        int bar = (int)(f * (h - 2) + 0.5f);
+        if (!raw && best <= 0) continue;
+        bar = bar < 1 ? 1 : bar;
+        canvas_fill(c, x + col, y + h - 1 - bar, 1, bar, heat(f));
     }
+}
+
+static void draw_history_in(canvas_t *c, int ox, const button_t *b)
+{
+    int sh = spark_h(b);
+    draw_levels(c, b->x - ox + 7, b->y + b->h - 7 - sh, b->w - 14, sh, s_ch_history[b->id - BUTTON_CHANNEL], CH_HISTORY,
+                s_ch_head, true);
 }
 
 static void format_uint(char *out, unsigned v);
@@ -384,14 +390,7 @@ static void draw_history(canvas_t *c, int x, int y, int w, int h)
 {
     const char *label = s_state.mode == UI_HDZERO ? (s_state.locked ? "LINK" : "NO LINK") : (s_state.locked ? "SIGNAL" : "NO SIGNAL");
     canvas_text(c, &font_small, x, y - 8, label, s_state.locked ? DIM : POOR);
-    canvas_fill(c, x, y + h - 1, w, 1, FAINT);
-    int bars = w / (HISTORY_BAR_W + 1);
-    bars = bars > HISTORY ? HISTORY : bars;
-    for (int k = 0; k < bars; ++k) {
-        int v = s_history[(s_history_head - 1 - k + HISTORY) % HISTORY];
-        int bh = v * (h - 2) / 100, bx = x + w - (k + 1) * (HISTORY_BAR_W + 1);
-        if (bh) canvas_fill(c, bx, y + h - 1 - bh, HISTORY_BAR_W, bh, heat(v / 100.0f));
-    }
+    draw_levels(c, x, y, w, h, s_history, HISTORY, s_history_head, false);
 }
 
 #define HISTORY_Y 336
