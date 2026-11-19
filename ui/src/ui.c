@@ -23,10 +23,12 @@
 #define LEVEL_FULL 55
 #define RADIUS 12
 #define EDGE 2
-/* The signal history: a sample every HISTORY_MS. */
+/* The channels' level history: a sample every HISTORY_MS. */
 #define HISTORY_MS 200
 #define REDRAW_TICKS 1
-#define HISTORY 60
+/* The main strip's signal history: one sample per pixel column of its graph, about 12 s across. */
+#define HISTORY (UI_STRIP_W - 24)
+#define MAIN_HISTORY_MS 80
 
 static const char BANDS[] = "RABEFL";
 static const char *const BAND_NAMES[] = {"R", "A", "B", "E", "F", "L"};
@@ -66,7 +68,7 @@ static int8_t s_ch_history[48][CH_HISTORY];
 static int s_ch_head;
 static bool s_ch_ready;
 static int s_history_head;
-static uint32_t s_history_ms;
+static uint32_t s_history_ms, s_main_ms;
 static bool s_have_state, s_dirty = true;
 /* Only the main screen's signal history moved since the last draw; and what the next draw redraws, and the rows it did. */
 static bool s_history_dirty, s_draw_all, s_draw_history;
@@ -116,10 +118,14 @@ bool ui_update(const ui_state_t *now, uint32_t ms)
     if (!s_have_state || !same_state(now, &s_state)) s_dirty = true;
     s_state = *now;
     s_have_state = true;
-    if ((uint32_t)(ms - s_history_ms) >= HISTORY_MS) {
-        s_history_ms = ms;
+    if ((uint32_t)(ms - s_main_ms) >= MAIN_HISTORY_MS) {
+        s_main_ms = ms;
         s_history[s_history_head] = (int8_t)signal_now(now);
         s_history_head = (s_history_head + 1) % HISTORY;
+        if (s_screen == SCREEN_MAIN) s_history_dirty = true;
+    }
+    if ((uint32_t)(ms - s_history_ms) >= HISTORY_MS) {
+        s_history_ms = ms;
         if (!s_ch_ready) {
             for (int i = 0; i < 48; ++i)
                 for (int k = 0; k < CH_HISTORY; ++k) s_ch_history[i][k] = -128;
@@ -135,7 +141,6 @@ bool ui_update(const ui_state_t *now, uint32_t ms)
         static unsigned ticks;
         if (++ticks % REDRAW_TICKS == 0) {
             if (scanned) s_dirty = true;
-            else if (s_screen == SCREEN_MAIN) s_history_dirty = true;
         }
     }
     s_draw_all = s_dirty;
