@@ -1,6 +1,6 @@
 // One vectoring CORDIC (models/hdz_stageb.py's cordic(), hdz_front.py's cordic_angle(): the input shifted under 2^15,
-// then 14 iterations) for two users: the front end's CFO angle, here, and stage B's run phase from another clock,
-// by a toggled request and acknowledgement. Each user's operands stay put until its answer.
+// then 14 iterations, two clocks each) for two users: the front end's CFO angle, here, and stage B's run phase from
+// another clock, by a toggled request and acknowledgement. Each user's operands stay put until its answer.
 module hdz_cordic_svc (
     input  wire               clk,
     // this clock's user: start, then done with the angle
@@ -30,6 +30,10 @@ module hdz_cordic_svc (
     reg signed [39:0] nx = 0, ny = 0;
     reg signed [17:0] cx = 0, cy = 0;
     reg [15:0] cz = 0;
+    // one shifter for both: y >>> it on the first clock of an iteration, held, x >>> it on the second
+    reg half = 0;
+    reg signed [17:0] ys = 0;
+    wire signed [17:0] sh = (half ? cx : cy) >>> it;
     always @(posedge clk) begin
         r_s <= {r_s[0], r_req};
         l_done <= 0;
@@ -55,16 +59,21 @@ module hdz_cordic_svc (
                 if (nx < 0) begin cx <= -nx[17:0]; cy <= -ny[17:0]; cz <= 16'h8000; end
                 else begin cx <= nx[17:0]; cy <= ny[17:0]; cz <= 0; end
                 it <= 0;
+                half <= 0;
                 st <= 2;
             end
-            2: begin
+            2: if (!half) begin
+                ys <= sh;
+                half <= 1;
+            end else begin
+                half <= 0;
                 if (cy >= 0) begin
-                    cx <= cx + (cy >>> it);
-                    cy <= cy - (cx >>> it);
+                    cx <= cx + ys;
+                    cy <= cy - sh;
                     cz <= cz + ATAN[16 * it +: 16];
                 end else begin
-                    cx <= cx - (cy >>> it);
-                    cy <= cy + (cx >>> it);
+                    cx <= cx - ys;
+                    cy <= cy + sh;
                     cz <= cz - ATAN[16 * it +: 16];
                 end
                 if (it == 13) st <= 3;
