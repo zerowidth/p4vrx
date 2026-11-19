@@ -262,6 +262,32 @@ static void draw_button(canvas_t *c, int ox, const button_t *b)
 #define SPARK_FLOOR 20
 #define SPARK_TOP 45
 
+/* A level as a fraction: 0 at the noise floor, 1 for a close transmitter. */
+static float level_frac(int level)
+{
+    if (level == -128) return 0;
+    float f = (float)(level - SPARK_FLOOR) / (SPARK_TOP - SPARK_FLOOR);
+    return f < 0.04f ? 0.04f : f > 1 ? 1 : f;
+}
+
+static uint16_t mix(uint16_t a, uint16_t b, float t)
+{
+    int r = (int)((a >> 11) + ((b >> 11) - (a >> 11)) * t);
+    int g = (int)(((a >> 5) & 63) + (((b >> 5) & 63) - ((a >> 5) & 63)) * t);
+    int bl = (int)((a & 31) + ((b & 31) - (a & 31)) * t);
+    return (uint16_t)(r << 11 | g << 5 | bl);
+}
+
+/* A level's colour on matplotlib's viridis, from deep purple for noise to yellow for a transmitter close by. */
+static uint16_t heat(float f)
+{
+    static const uint16_t ramp[] = {RGB565(0x44, 0x01, 0x54), RGB565(0x3b, 0x52, 0x8b), RGB565(0x21, 0x91, 0x8c),
+                                    RGB565(0x5e, 0xc9, 0x62), RGB565(0xfd, 0xe7, 0x25)};
+    float x = f * 4;
+    int i = x >= 4 ? 3 : (int)x;
+    return mix(ramp[i], ramp[i + 1], x - i);
+}
+
 static int spark_h(const button_t *b)
 {
     return b->h / 2;
@@ -283,8 +309,7 @@ static void draw_history_in(canvas_t *c, int ox, const button_t *b)
         if (best == -128) continue;
         int bar = (best - SPARK_FLOOR) * (sh - 1) / (SPARK_TOP - SPARK_FLOOR);
         bar = bar < 1 ? 1 : bar > sh - 1 ? sh - 1 : bar;
-        uint16_t color = best >= 35 ? GOOD : best >= 28 ? FAIR : DIM;
-        canvas_fill(c, x0 + col, y1 - 1 - bar, 1, bar, color);
+        canvas_fill(c, x0 + col, y1 - 1 - bar, 1, bar, heat(level_frac(best)));
     }
 }
 
@@ -365,7 +390,7 @@ static void draw_history(canvas_t *c, int x, int y, int w, int h)
     for (int k = 0; k < bars; ++k) {
         int v = s_history[(s_history_head - 1 - k + HISTORY) % HISTORY];
         int bh = v * (h - 2) / 100, bx = x + w - (k + 1) * (HISTORY_BAR_W + 1);
-        if (bh) canvas_fill(c, bx, y + h - 1 - bh, HISTORY_BAR_W, bh, v > 66 ? GOOD : v > 33 ? FAIR : POOR);
+        if (bh) canvas_fill(c, bx, y + h - 1 - bh, HISTORY_BAR_W, bh, heat(v / 100.0f));
     }
 }
 
@@ -381,32 +406,6 @@ static int recent_level(int ch, int samples)
         if (v > best) best = v;
     }
     return best;
-}
-
-/* A level as a fraction of a bump's height: 0 at the noise floor, 1 for a close transmitter. */
-static float level_frac(int level)
-{
-    if (level == -128) return 0;
-    float f = (float)(level - SPARK_FLOOR) / (SPARK_TOP - SPARK_FLOOR);
-    return f < 0.04f ? 0.04f : f > 1 ? 1 : f;
-}
-
-static uint16_t mix(uint16_t a, uint16_t b, float t)
-{
-    int r = (int)((a >> 11) + ((b >> 11) - (a >> 11)) * t);
-    int g = (int)(((a >> 5) & 63) + (((b >> 5) & 63) - ((a >> 5) & 63)) * t);
-    int bl = (int)((a & 31) + ((b & 31) - (a & 31)) * t);
-    return (uint16_t)(r << 11 | g << 5 | bl);
-}
-
-/* A level's colour on matplotlib's viridis, from deep purple for noise to yellow for a transmitter close by. */
-static uint16_t heat(float f)
-{
-    static const uint16_t ramp[] = {RGB565(0x44, 0x01, 0x54), RGB565(0x3b, 0x52, 0x8b), RGB565(0x21, 0x91, 0x8c),
-                                    RGB565(0x5e, 0xc9, 0x62), RGB565(0xfd, 0xe7, 0x25)};
-    float x = f * 4;
-    int i = x >= 4 ? 3 : (int)x;
-    return mix(ramp[i], ramp[i + 1], x - i);
 }
 
 /* The bump's shape at t from its centre in half widths: (1 - t^2)^2, a bell that meets the floor at |t| = 1. */
