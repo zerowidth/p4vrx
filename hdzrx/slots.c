@@ -50,9 +50,12 @@ int hz_slot_symbols(const uint16_t *w, size_t n, hz_slot_sym *sym, int max, uint
     return ns;
 }
 
+static int64_t now(const hz_opts *o) { return o->now_us ? o->now_us() : 0; }
+
 int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *info, hz_frame_cb cb, void *ctx)
 {
     memset(info, 0, sizeof *info);
+    int64_t t0 = now(o);
     /* one header word a symbol: count them first, since n / 2 would ask the P4 for megabytes */
     int max = 1;
     for (size_t i = 0; i < n; ++i) max += lanes14(w[i]) >> 12 == 3;
@@ -67,6 +70,7 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
     }
     size_t used;
     int ns = hz_slot_symbols(w, n, sym, max, all, cap, &used);
+    info->us[HZ_T_STREAM] += now(o) - t0;
     info->nsym = ns;
     /* A run starts the symbol before its first coherent one; the stream marks only the coherent ones. */
     int nrun = 0;
@@ -86,6 +90,7 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
         for (int u = b; u <= xi && ok; ++u) ok = ((sym[u].t - sym[b].t) & 0xfff) == (unsigned)(u - b);
         for (int u = b; u < b + nd && ok; ++u) ok = sym[u].data && sym[u].nslots > 0;
         if (!ok || !sym[xi].data) continue;
+        t0 = now(o);
         hz_frame f = {.index = frames, .mode = m, .width = 16 * m->cols, .height = 8 * m->rows, .o0 = -1};
         size_t total = 0;
         uint8_t *slots = malloc((size_t)(nd + 1) * MAX_SLOTS);
@@ -114,7 +119,10 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
         if (f.hp_zero_fraction < 0.5f)
             for (size_t s = 0; s < total; ++s) slots[s] ^= 3, f.rot = 2;
         f.slots = slots, f.nslots = (int)total;
+        int64_t t1 = now(o);
+        info->us[HZ_T_STREAM] += t1 - t0;
         f.nmissing = hz_decode_picture(m, slots, (int)total, !o->no_conceal, Y, Cb, Cr, missing);
+        info->us[HZ_T_CODEC] += now(o) - t1;
         f.y = Y, f.cb = Cb, f.cr = Cr, f.missing = missing;
         char name[32];
         snprintf(name, sizeof name, "f%d.slots", frames);
