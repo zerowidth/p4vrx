@@ -109,12 +109,12 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
         size_t total = 0;
         uint8_t *slots = malloc((size_t)(nd + 1) * MAX_SLOTS);
         int16_t *Y = NULL, *Cb = NULL, *Cr = NULL;
-        if (!o->row_out) {
+        if (!o->row_out && !o->no_picture) {
             Y = malloc((size_t)f.width * f.height * 2), Cb = malloc((size_t)f.width / 2 * f.height * 2);
             Cr = malloc((size_t)f.width / 2 * f.height * 2);
         }
         uint8_t *missing = malloc((size_t)m->rows * m->cols);
-        if (!slots || (!o->row_out && (!Y || !Cb || !Cr)) || !missing) {
+        if (!slots || (!o->row_out && !o->no_picture && (!Y || !Cb || !Cr)) || !missing) {
             free(slots), free(Y), free(Cb), free(Cr), free(missing);
             frames = -1;
             break;
@@ -144,7 +144,7 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
         f.slots = slots, f.nslots = (int)total;
         int64_t t1 = now(o);
         info->us[HZ_T_STREAM] += t1 - t0;
-        f.nmissing = hz_decode_picture(m, slots, (int)total, !o->no_conceal, Y, Cb, Cr, missing, o);
+        if (!o->no_picture) f.nmissing = hz_decode_picture(m, slots, (int)total, !o->no_conceal, Y, Cb, Cr, missing, o);
         info->us[HZ_T_CODEC] += now(o) - t1;
         f.y = Y, f.cb = Cb, f.cr = Cr, f.missing = missing;
         char name[32];

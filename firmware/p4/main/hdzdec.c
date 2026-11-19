@@ -6,6 +6,7 @@
 
 #include "esp_cpu.h"
 #include "driver/jpeg_decode.h"
+#include "driver/ppa.h"
 #include "esp_heap_caps.h"
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
@@ -208,6 +209,32 @@ static void jpeg_spike(const hz_frame *f)
     }
     say("jpeg frame %d: %u bytes, re-coded in %lld us; engine to YUV422 %lld us (%s), to RGB565 %lld us (%s)\n", f->index,
         (unsigned)n, t1 - t0, dt[0], esp_err_to_name(e[0]), dt[1], esp_err_to_name(e[1]));
+    if (!s_show || !frames_ready()) return;
+    /* onto the panel: the engine to 4:2:0, the PPA into the letterboxed 720x480 frame (720x360 from row 60) */
+    static ppa_client_handle_t ppa;
+    if (!ppa) {
+        const ppa_client_config_t pc = {.oper_type = PPA_OPERATION_SRM};
+        if (ppa_register_client(&pc, &ppa) != ESP_OK) return;
+    }
+    const jpeg_decode_cfg_t yuv = {.output_format = JPEG_DECODE_OUT_FORMAT_YUV420};
+    uint32_t got = 0;
+    int64_t a = esp_timer_get_time();
+    esp_err_t ed = jpeg_decoder_process(dec, &yuv, in, (uint32_t)n, out, (uint32_t)out_cap, &got);
+    int64_t b = esp_timer_get_time();
+    const int W = 16 * f->mode->cols, H = 8 * f->mode->rows;
+    const ppa_srm_oper_config_t srm = {
+        .in = {.buffer = out, .pic_w = W, .pic_h = H, .block_w = W, .block_h = H, .srm_cm = PPA_SRM_COLOR_MODE_YUV420},
+        .out = {.buffer = s_frame[s_wr], .buffer_size = 720 * 480 * 3 / 2, .pic_w = 720, .pic_h = 480, .block_offset_y = 60,
+                .srm_cm = PPA_SRM_COLOR_MODE_YUV420},
+        .scale_x = 720.0f / W, .scale_y = 360.0f / H, .mode = PPA_TRANS_MODE_BLOCKING};
+    esp_err_t ep = ed == ESP_OK ? ppa_do_scale_rotate_mirror(ppa, &srm) : ed;
+    int64_t c = esp_timer_get_time();
+    if (ep == ESP_OK) {
+        if (f->index == 0 && want(NULL, "lcd")) dump(NULL, "lcd", s_frame[s_wr], 720 * 480 * 3 / 2);
+        lcd_still(s_frame[s_wr]), s_wr ^= 1;
+    }
+    say("jpeg frame %d shown: engine to 4:2:0 %lld us, PPA %lld us (%s); %lld us from slots to panel\n", f->index, b - a, c - b,
+        esp_err_to_name(ep), (t1 - t0) + (c - a));
 }
 
 /* One row of records (the middle one) decoded again and again from internal RAM: cycles a record to unpack the terms
@@ -244,7 +271,7 @@ static void on_frame(void *ctx, const hz_frame *f)
 {
     if (s_bench && f->index == 0) bench(f);
     if (s_jpeg) jpeg_spike(f);
-    if (s_show && f->index == 0) {
+    if (s_show && f->index == 0 && !s_jpeg) {
         if (f->y) to_lcd(f);
         else lcd_still(s_frame[s_wr]), s_wr ^= 1;
     }
@@ -274,7 +301,7 @@ static void run(int frames, size_t window, int conceal)
     if (n > window) n = window;
     size_t used = ((const uint8_t *)raw - buf) + (n * 2 + 127) / 128 * 128;
     hz_opts o = {.dump = dump, .want = want, .alloc = alloc, .alloc_fast = s_words == IQ_SLOTS ? alloc_strip : alloc_fast, .release = heap_caps_free, .now_us = now_us, .yield = yield, .both = both,
-                 .row_out = frames_ready() ? row_out : NULL, .half = s_half,
+                 .row_out = frames_ready() ? row_out : NULL, .half = s_half, .no_picture = s_jpeg != 0,
                  .max_frames = frames, .no_conceal = !conceal,
                  .mode = s_mode[0] ? s_mode : NULL, .ref_runs = s_ref_runs, .no_gap = s_no_gap, .force = s_force};
     if (used < cap) o.y_buf = (hz_cf *)(buf + used), o.y_cap = (cap - used) / sizeof(hz_cf);
