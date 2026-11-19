@@ -842,8 +842,8 @@ bool iq_grab(int n, bool wide, bool hold, int data)
     if (n <= 0 || n > MAX_SAMPLES) n = CAPTURE_SAMPLES;
     int feat = nano_features();
     bool spectra = data == IQ_SPECTRA, slots = data == IQ_SLOTS;
-    if (nano_build() < 3 || (spectra && !(feat & NANO_HAS_HDZ)) || (slots && (!(feat & NANO_HAS_HDZ) || nano_build() < 8))) {
-        say(spectra ? "err grab spectra needs the Nano's hdz_top\n" : slots ? "err grab slots needs the Nano's hdz_top build 8 or later\n"
+    if (nano_build() < 3 || (spectra && !(feat & NANO_HAS_HDZ)) || (slots && (!(feat & NANO_HAS_HDZ) || nano_build() < 9))) {
+        say(spectra ? "err grab spectra needs the Nano's hdz_top\n" : slots ? "err grab slots needs the Nano's hdz_top build 9 or later (slot words in HP and LP pairs)\n"
                     : "err grab needs the Nano's fm_top build 3 or later\n");
         return false;
     }

@@ -104,8 +104,11 @@ typedef struct {
     float hp_zero_fraction;
     int nspecials;
     int specials[32];
-    /* One slot per byte: bits b0..b3 in bits 0..3, bit 4 set if the slot is on a noisy bin, bit 5 if it wasn't sent. */
+    /* One slot per byte: bits b0..b3 in bits 0..3, bit 4 set if the slot is on a noisy bin, bit 5 if it wasn't sent.
+     * NULL when the slots come as bit planes instead (the Nano's stream): hp the slots' b0 b1 pairs, lp their b2 b3,
+     * two bits a slot, MSB first, in 32-bit words with two to spare past the end. */
     const uint8_t *slots;
+    const uint32_t *hp, *lp;
     int nslots;
     /* height x width luma and height x width/2 chroma, as hdzrx's planes rounded (luma around 128, chroma around 0). */
     const int16_t *y, *cb, *cr;
@@ -114,6 +117,19 @@ typedef struct {
 } hz_frame;
 
 typedef void (*hz_frame_cb)(void *ctx, const hz_frame *f);
+
+/* A frame's slots for the codec and the JPEG writer, in either form */
+typedef struct {
+    const uint8_t *slots;
+    const uint32_t *hp, *lp;
+    int nslots;
+} hz_slots_t;
+
+static inline hz_slots_t hz_frame_slots(const hz_frame *f)
+{
+    hz_slots_t s = {f->slots, f->hp, f->lp, f->nslots};
+    return s;
+}
 
 /* raw: the capture's u16 words (I low byte, Q high byte, int8 each). Returns frames decoded, or -1 on no memory. */
 int hz_receive(const uint16_t *raw, size_t n, double fs_in, const hz_opts *o, hz_info *info, hz_frame_cb cb, void *ctx);
@@ -143,11 +159,11 @@ void hz_row_rgb(const int16_t *y, const int16_t *cb, const int16_t *cr, int code
 
 /* Internal, shared between phy.c and codec.c. */
 void hz_fft(hz_cf *x);
-void hz_bench_row(const hz_mode *m, const uint8_t *row_slots, int s, int reps, int16_t *strip);
+void hz_bench_row(const hz_mode *m, const hz_slots_t *row, int s, int reps, int16_t *strip);
 /* A frame's slots as a baseline JPEG (4:2:2, W x H coded, range expanded, a restart marker a row), concealed as the
  * codec does, its halves on both cores if o->both; qy and qc in zigzag order. Returns its bytes, or more than cap if it
  * didn't fit. */
-size_t hz_jpeg_frame(const hz_mode *m, const uint8_t *slots, int nslots, int conceal, const uint8_t qy[64], const uint8_t qc[64],
+size_t hz_jpeg_frame(const hz_mode *m, const hz_slots_t *src, int conceal, const uint8_t qy[64], const uint8_t qc[64],
                      uint8_t *out, size_t cap, const hz_opts *o);
-int hz_decode_picture(const hz_mode *m, const uint8_t *slots, int nslots, int conceal, int16_t *Y, int16_t *Cb, int16_t *Cr,
+int hz_decode_picture(const hz_mode *m, const hz_slots_t *src, int conceal, int16_t *Y, int16_t *Cb, int16_t *Cr,
                       uint8_t *missing, const hz_opts *o);

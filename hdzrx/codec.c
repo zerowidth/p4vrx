@@ -119,6 +119,38 @@ static void block_bits(const uint8_t *slots, int n, bits_t *r)
     r->n = 4 * n, r->p = 0, r->jz = NULL;
 }
 
+/* The same from the bit planes: the block's 2n HP bits from bit 2 s0 of hp, then its 2n LP bits from lp. */
+static inline uint32_t peek32(const uint32_t *w, int bit)
+{
+    int i = bit >> 5, o = bit & 31;
+    return o ? w[i] << o | w[i + 1] >> (32 - o) : w[i];
+}
+
+static void block_bits_planes(const uint32_t *hp, const uint32_t *lp, int s0, int n, bits_t *r)
+{
+    uint32_t acc = 0;
+    int have = 0, k = 0;
+    for (int plane = 0; plane < 2; ++plane) {
+        const uint32_t *src = plane ? lp : hp;
+        for (int pos = 2 * s0, left = 2 * n; left > 0;) {
+            int take = left < 32 ? left : 32;
+            uint32_t v = peek32(src, pos);
+            if (take < 32) v &= ~0u << (32 - take);
+            acc |= v >> have;
+            if (have + take >= 32) {
+                r->w[k++] = acc;
+                acc = have ? v << (32 - have) : 0;
+                have = have + take - 32;
+            } else {
+                have += take;
+            }
+            pos += take, left -= take;
+        }
+    }
+    r->w[k] = acc, r->w[k + 1] = r->w[k + 2] = 0;
+    r->n = 4 * n, r->p = 0, r->jz = NULL;
+}
+
 /* n magnitudes of width w, read together when they fit a word */
 static inline void same(bits_t *r, int n, int w, int *vals)
 {
@@ -339,8 +371,8 @@ static void idct(int32_t X[8][8], int16_t *out, int stride, int bias)
 
 typedef struct {
     const hz_mode *m;
-    const uint8_t *slots;
-    int nslots, conceal, row0, row1;
+    hz_slots_t src;
+    int conceal, row0, row1;
     int16_t *Y, *Cb, *Cr;
     uint8_t *missing;
     const hz_opts *o;
@@ -352,29 +384,38 @@ static int bad_record(const rows_job *j, int row, int col)
 {
     const hz_mode *m = j->m;
     const int L = m->luma, rec = 2 * L + 2 * m->chroma, s0 = rec * (m->cols * row + col);
-    if (s0 + rec > j->nslots) return 1;
+    if (s0 + rec > j->src.nslots) return 1;
+    const uint8_t *sl = j->src.slots;
+    if (!sl) return 0;  /* bit planes carry no flags */
     for (int i = 0; i < rec; ++i)
-        if (j->slots[s0 + i] & 0x20) return 1;
+        if (sl[s0 + i] & 0x20) return 1;
     for (int i = 0; j->conceal && i < HEADER_SLOTS; ++i)
-        if ((j->slots[s0 + i] | j->slots[s0 + L + i]) & 0x10) return 1;
+        if ((sl[s0 + i] | sl[s0 + L + i]) & 0x10) return 1;
     return 0;
+}
+
+/* the block of n slots from slot s0 of the frame */
+static inline void get_block(const hz_slots_t *src, int s0, int n, bits_t *r)
+{
+    if (src->slots) block_bits(src->slots + s0, n, r);
+    else block_bits_planes(src->hp, src->lp, s0, n, r);
 }
 
 static void decode_record(const rows_job *j, int row, int col, int16_t *yb, int W, int16_t *cbb, int16_t *crb, int CW)
 {
     const hz_mode *m = j->m;
     const int L = m->luma, C = m->chroma, h = j->s == 4;
-    const uint8_t *rs = j->slots + (2 * L + 2 * C) * (m->cols * row + col);
+    const int s0 = (2 * L + 2 * C) * (m->cols * row + col);
     bits_t r;
     int32_t X[8][8];
     for (int blk = 0; blk < 2; ++blk) {
-        block_bits(rs + blk * L, L, &r);
+        get_block(&j->src, s0 + blk * L, L, &r);
         luma_coeffs(&r, X, h);
         if (h) idct_half(X, yb + 4 * blk, W, 128);
         else idct(X, yb + 8 * blk, W, 128);
     }
     for (int k = 0; k < 2; ++k) {
-        block_bits(rs + 2 * L + k * C, C, &r);
+        get_block(&j->src, s0 + 2 * L + k * C, C, &r);
         chroma_coeffs(&r, X, h);
         if (h) idct_half(X, k ? crb : cbb, CW, 0);
         else idct4(X, k ? crb : cbb, CW);
@@ -443,11 +484,12 @@ static void decode_strips(void *p)
 
 /* One row of records decoded `reps` times, each into the same record-sized `strip` (256 int16 in fast memory): s 8 or
  * 4, or 0 to unpack the terms without an IDCT. For timing the codec's parts on a device. */
-void hz_bench_row(const hz_mode *m, const uint8_t *row_slots, int s, int reps, int16_t *strip)
+void hz_bench_row(const hz_mode *m, const hz_slots_t *row, int s, int reps, int16_t *strip)
 {
     const int s0 = s;
     if (s < 0) s = 0;
-    rows_job j = {.m = m, .slots = row_slots, .nslots = (2 * m->luma + 2 * m->chroma) * m->cols, .s = s ? s : 8};
+    rows_job j = {.m = m, .src = *row, .s = s ? s : 8};
+    j.src.nslots = (2 * m->luma + 2 * m->chroma) * m->cols;
     const int W = 2 * j.s, CW = j.s, L = m->luma, C = m->chroma;
     for (int k = 0; k < reps; ++k)
         for (int col = 0; col < m->cols; ++col) {
@@ -455,18 +497,16 @@ void hz_bench_row(const hz_mode *m, const uint8_t *row_slots, int s, int reps, i
                 decode_record(&j, 0, col, strip, W, strip + j.s * W, strip + j.s * W + j.s * CW, CW);
                 continue;
             }
-            const uint8_t *rs = row_slots + (2 * L + 2 * C) * col;
+            const int rs = (2 * L + 2 * C) * col;
             bits_t r;
             int32_t X[8][8];
             if (s0 < 0) {
-                for (int b = 0; b < 2; ++b) block_bits(rs + b * L, L, &r), strip[0] += (int16_t)r.w[0];
-                for (int b = 0; b < 2; ++b) block_bits(rs + 2 * L + b * C, C, &r), strip[0] += (int16_t)r.w[0];
-                if (s0 == -2) memset(X, 0, sizeof X), memset(X, 0, sizeof X), memset(X, 0, sizeof X), memset(X, 0, sizeof X), strip[1] += (int16_t)X[1][1];
+                for (int b = 0; b < 2; ++b) get_block(&j.src, rs + b * L, L, &r), strip[0] += (int16_t)r.w[0];
+                for (int b = 0; b < 2; ++b) get_block(&j.src, rs + 2 * L + b * C, C, &r), strip[0] += (int16_t)r.w[0];
                 continue;
             }
-            const int h = 0;
-            for (int b = 0; b < 2; ++b) block_bits(rs + b * L, L, &r), luma_coeffs(&r, X, h);
-            for (int b = 0; b < 2; ++b) block_bits(rs + 2 * L + b * C, C, &r), chroma_coeffs(&r, X, h);
+            for (int b = 0; b < 2; ++b) get_block(&j.src, rs + b * L, L, &r), luma_coeffs(&r, X, 0);
+            for (int b = 0; b < 2; ++b) get_block(&j.src, rs + 2 * L + b * C, C, &r), chroma_coeffs(&r, X, 0);
             strip[0] += (int16_t)X[0][0];
         }
 }
@@ -475,12 +515,12 @@ void hz_bench_row(const hz_mode *m, const uint8_t *row_slots, int s, int reps, i
  * has no FEC, so a wrong header bit garbles a block. Records with a slot not sent (the gap rule) are concealed too.
  * Each half of the rows decodes on its own core, if o->both. Without planes (Y NULL) each row of records goes out to
  * o->row_out as a strip; else into the planes, concealed afterwards in row order. Returns the records concealed. */
-int hz_decode_picture(const hz_mode *m, const uint8_t *slots, int nslots, int conceal, int16_t *Y, int16_t *Cb, int16_t *Cr,
+int hz_decode_picture(const hz_mode *m, const hz_slots_t *src, int conceal, int16_t *Y, int16_t *Cb, int16_t *Cr,
                       uint8_t *missing, const hz_opts *o)
 {
     const int W = 16 * m->cols, CW = 8 * m->cols, half = m->rows / 2;
     const int strips = o && o->row_out && !Y;
-    rows_job a = {m, slots, nslots, conceal, 0, half, Y, Cb, Cr, missing, o, strips && o->half ? 4 : 8}, b = a;
+    rows_job a = {m, *src, conceal, 0, half, Y, Cb, Cr, missing, o, strips && o->half ? 4 : 8}, b = a;
     b.row0 = half, b.row1 = m->rows;
     void (*fn)(void *) = strips ? decode_strips : decode_rows;
     if (o && o->both) o->both(fn, &a, &b);
@@ -608,8 +648,8 @@ static void jw_dht(jw_t *w, int cls_id, const uint8_t *bits, const uint8_t *vals
 
 typedef struct {
     const hz_mode *m;
-    const uint8_t *slots;
-    int nslots, conceal, row0, row1;
+    hz_slots_t src;
+    int conceal, row0, row1;
     const int32_t *fy, *fc;
     jw_t w;
 } jpeg_job;
@@ -643,7 +683,7 @@ static void jpeg_rows(void *p)
 {
     jpeg_job *j = p;
     const hz_mode *m = j->m;
-    rows_job rj = {.m = m, .slots = j->slots, .nslots = j->nslots, .conceal = j->conceal, .s = 8};
+    rows_job rj = {.m = m, .src = j->src, .conceal = j->conceal, .s = 8};
     const int L = m->luma, C = m->chroma, rec = 2 * L + 2 * C;
     bits_t r;
     int32_t X[8][8];
@@ -662,15 +702,15 @@ static void jpeg_rows(void *p)
                 jw_block_n(&j->w, zz, 1, &pb, &s_dcc, &s_acc), jw_block_n(&j->w, zz, 1, &pr, &s_dcc, &s_acc);
                 continue;
             }
-            const uint8_t *rs = j->slots + rec * (m->cols * src + col);
+            const int rs = rec * (m->cols * src + col);
             for (int b = 0; b < 2; ++b) {
-                block_bits(rs + b * L, L, &r), r.jz = zz, r.jf = j->fy, luma_coeffs(&r, X, 0);
+                get_block(&j->src, rs + b * L, L, &r), r.jz = zz, r.jf = j->fy, luma_coeffs(&r, X, 0);
                 zz[0] = (int16_t)(zz[0] + 8 > 1023 ? 1023 : zz[0] + 8);
                 jw_block_n(&j->w, zz, 32, &py, &s_dcl, &s_acl);
             }
-            block_bits(rs + 2 * L, C, &r), r.jz = zz, r.jf = j->fc, chroma_coeffs(&r, X, 0);
+            get_block(&j->src, rs + 2 * L, C, &r), r.jz = zz, r.jf = j->fc, chroma_coeffs(&r, X, 0);
             jw_block_n(&j->w, zz, 8, &pb, &s_dcc, &s_acc);
-            block_bits(rs + 2 * L + C, C, &r), r.jz = zz, r.jf = j->fc, chroma_coeffs(&r, X, 0);
+            get_block(&j->src, rs + 2 * L + C, C, &r), r.jz = zz, r.jf = j->fc, chroma_coeffs(&r, X, 0);
             jw_block_n(&j->w, zz, 8, &pr, &s_dcc, &s_acc);
         }
         if (j->w.have) jw_bits(&j->w, 0x7f, 8 - j->w.have);
@@ -678,7 +718,7 @@ static void jpeg_rows(void *p)
     }
 }
 
-size_t hz_jpeg_frame(const hz_mode *m, const uint8_t *slots, int nslots, int conceal, const uint8_t qy[64], const uint8_t qc[64],
+size_t hz_jpeg_frame(const hz_mode *m, const hz_slots_t *src, int conceal, const uint8_t qy[64], const uint8_t qc[64],
                      uint8_t *out, size_t cap, const hz_opts *o)
 {
     static int built;
@@ -721,8 +761,8 @@ size_t hz_jpeg_frame(const hz_mode *m, const uint8_t *slots, int nslots, int con
     /* the top half after the header, the bottom half from the buffer's middle, moved down after */
     const int half = m->rows / 2;
     size_t mid = w.n + (cap - w.n) / 2;
-    jpeg_job a = {m, slots, nslots, conceal, 0, half, fy, fc, {out + w.n, 0, mid - w.n, 0, 0}};
-    jpeg_job b = {m, slots, nslots, conceal, half, m->rows, fy, fc, {out + mid, 0, cap - mid - 2, 0, 0}};
+    jpeg_job a = {m, *src, conceal, 0, half, fy, fc, {out + w.n, 0, mid - w.n, 0, 0}};
+    jpeg_job b = {m, *src, conceal, half, m->rows, fy, fc, {out + mid, 0, cap - mid - 2, 0, 0}};
     if (o && o->both) o->both(jpeg_rows, &a, &b);
     else jpeg_rows(&a), jpeg_rows(&b);
     if (a.w.n > a.w.cap || b.w.n > b.w.cap) return cap + 1;

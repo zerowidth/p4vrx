@@ -13,7 +13,7 @@ module hdz_top (
     input  wire        i2c_scl,
     inout  wire        i2c_sda
 );
-    fm_top #(.BUILD(8'h08), .WITH_FM(0), .WITH_CVBS(0), .WITH_HDZ(1), .WITH_CP(0)) top (
+    fm_top #(.BUILD(8'h09), .WITH_FM(0), .WITH_CVBS(0), .WITH_HDZ(1), .WITH_CP(0)) top (
         .clk_27m(clk_27m), .spk_en(spk_en), .c5_clk(c5_clk), .c5_q(c5_q), .c5_i(c5_i), .p4_pclk(p4_pclk), .p4_d(p4_d),
         .p4_en(p4_en), .i2c_scl(i2c_scl), .i2c_sda(i2c_sda)
     );

@@ -1,9 +1,9 @@
 // Stage B on its own clock: the front end's bins (clk40) cross into clk, through hdz_sb_in and hdz_sb_pass, and the
 // slots come back to clk40 as 14-bit bus words, a word whenever `take` asks (docs/hdzero-fpga.md):
-//   01 s2 s1 s0  three slots, the first in the low bits
-//   10 t         the symbol's count, 12 bits; after its slots
-//   11 h d f s off n   training, data, frame start, special, the pilot offset (5 bits), slots in the last slot word
-//                (0: none, 3: full)
+//   01 p          six slots' HP pairs (b0 b1), then a word of their LP pairs (b2 b3), the first slot on top
+//   10 t          the symbol's count, 12 bits; after its slots
+//   11 h d f s off n   training, data, frame start, special, the pilot offset (5 bits), slots in the last pair of
+//                 slot words (0: none, 1-5, 6: full)
 //   00           idle
 module hdz_sb (
     input  wire               clk40,
@@ -73,37 +73,48 @@ module hdz_sb (
         if (sym_v) symbols <= symbols + 1'd1;
     end
 
-    // ---- slots three to a word, then the symbol's two header words
-    reg [11:0] pack = 0;
-    reg [1:0] n_pack = 0;
+    // ---- six slots' HP bit pairs (b0 b1) to a word, then their LP pairs (b2 b3), the first slot on top, so the P4
+    // finds each block's bits as two runs; then the symbol's two header words
+    reg [11:0] hp = 0, lp = 0;
+    reg [2:0] n6 = 0;
     reg any = 0;
-    reg [1:0] tail = 0;               // header words still to write: 2 then 1
+    reg lp_due = 0;                   // the LP word of a full six, the clock after its HP word
+    reg [11:0] lp_word = 0;
+    reg [2:0] tail = 0;               // after a symbol: 4 part HP, 3 part LP, 2 count, 1 header
     reg [11:0] h_t = 0;
     reg [11:0] h_b = 0;
     reg out_wr = 0;
     reg [13:0] out_d = 0;
+    wire [11:0] hp_n = {hp[9:0], slot[0], slot[1]}, lp_n = {lp[9:0], slot[2], slot[3]};
+    // a part-filled six, left-aligned
+    wire [3:0] pad = 4'd12 - {n6, 1'b0};
     always @(posedge clk) begin
         out_wr <= 0;
         if (slot_v) begin
             any <= 1;
-            if (n_pack == 2) begin
+            if (n6 == 5) begin
                 out_wr <= 1;
-                out_d <= {2'b01, slot, pack[11:4]};
-                n_pack <= 0;
+                out_d <= {2'b01, hp_n};
+                lp_word <= lp_n;
+                lp_due <= 1;
+                n6 <= 0;
             end else begin
-                pack <= {slot, pack[11:4]};
-                n_pack <= n_pack + 1'd1;
+                hp <= hp_n;
+                lp <= lp_n;
+                n6 <= n6 + 1'd1;
             end
-        end else if (sym_v) begin
-            // the part-filled word, if any, then the headers
-            if (n_pack != 0) begin
-                out_wr <= 1;
-                out_d <= {2'b01, n_pack == 1 ? {8'd0, pack[11:8]} : {4'd0, pack[11:4]}};
-            end
-            h_t <= sym_t[11:0];
-            h_b <= {sym_hi, sym_data, sym_frame, sym_special, sym_off, n_pack == 0 ? (any ? 2'd3 : 2'd0) : n_pack, 1'b0};
-            n_pack <= 0;
-            any <= 0;
+        end else if (lp_due) begin
+            out_wr <= 1;
+            out_d <= {2'b01, lp_word};
+            lp_due <= 0;
+        end else if (tail == 4) begin
+            out_wr <= 1;
+            out_d <= {2'b01, hp << pad};
+            tail <= 3;
+        end else if (tail == 3) begin
+            out_wr <= 1;
+            out_d <= {2'b01, lp << pad};
+            n6 <= 0;
             tail <= 2;
         end else if (tail == 2) begin
             out_wr <= 1;
@@ -113,6 +124,13 @@ module hdz_sb (
             out_wr <= 1;
             out_d <= {2'b11, h_b};
             tail <= 0;
+        end
+        // the symbol's end comes after its last slot, and may meet an LP word still to write
+        if (sym_v) begin
+            h_t <= sym_t[11:0];
+            h_b <= {sym_hi, sym_data, sym_frame, sym_special, sym_off, n6 != 0 ? n6 : any ? 3'd6 : 3'd0};
+            tail <= n6 != 0 ? 3'd4 : 3'd2;
+            any <= 0;
         end
     end
 

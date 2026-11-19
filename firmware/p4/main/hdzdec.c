@@ -191,7 +191,8 @@ static void jpeg_spike(const hz_frame *f)
     for (int k = 1; k < 64; ++k) q[k] = (uint8_t)s_jpeg;
     int64_t t0 = esp_timer_get_time();
     const hz_opts jo = {.both = both};
-    size_t n = hz_jpeg_frame(f->mode, f->slots, f->nslots, 1, q, q, in, in_cap, &jo);
+    const hz_slots_t src = hz_frame_slots(f);
+    size_t n = hz_jpeg_frame(f->mode, &src, 1, q, q, in, in_cap, &jo);
     int64_t t1 = esp_timer_get_time();
     if (n > in_cap) {
         say("err jpeg: %u bytes, more than %u\n", (unsigned)n, (unsigned)in_cap);
@@ -244,23 +245,35 @@ static void bench(const hz_frame *f)
 {
     const hz_mode *m = f->mode;
     const int rec = 2 * m->luma + 2 * m->chroma, row = m->rows / 2, reps = 20;
-    /* on the console task's stack, which is internal RAM */
+    /* on the console task's stack, which is internal RAM: the row as bytes, or as its stretch of the two planes */
     uint8_t slots[62 * 90];
+    uint32_t hp[62 * 90 * 2 / 32 + 4], lp[62 * 90 * 2 / 32 + 4];
     int16_t strip[256];
-    if ((size_t)rec * m->cols > sizeof slots) {
+    const int n = rec * m->cols, s0 = n * row;
+    if ((size_t)n > sizeof slots) {
         say("err bench: mode too wide\n");
         return;
     }
-    memcpy(slots, f->slots + (size_t)rec * m->cols * row, (size_t)rec * m->cols);
+    hz_slots_t src = {NULL, NULL, NULL, n};
+    if (f->slots) {
+        memcpy(slots, f->slots + s0, (size_t)n), src.slots = slots;
+    } else {
+        for (int i = 0; i < (2 * n + 31) / 32 + 2; ++i) {
+            int bit = 2 * s0 + 32 * i, w = bit >> 5, o = bit & 31;
+            hp[i] = o ? f->hp[w] << o | f->hp[w + 1] >> (32 - o) : f->hp[w];
+            lp[i] = o ? f->lp[w] << o | f->lp[w + 1] >> (32 - o) : f->lp[w];
+        }
+        src.hp = hp, src.lp = lp;
+    }
     uint32_t c[5];
     const int sizes[5] = {0, 8, 4, -1, -2};
     for (int k = 0; k < 5; ++k) {
-        hz_bench_row(m, slots, sizes[k], 1, strip);
+        hz_bench_row(m, &src, sizes[k], 1, strip);
         uint32_t t0 = esp_cpu_get_cycle_count();
-        hz_bench_row(m, slots, sizes[k], reps, strip);
+        hz_bench_row(m, &src, sizes[k], reps, strip);
         c[k] = (esp_cpu_get_cycle_count() - t0) / (reps * m->cols);
     }
-    say("bench row %d: block bits %lu, plus 4 clears %lu\n", row, (unsigned long)c[3], (unsigned long)c[4]);
+    say("bench row %d (%s): block bits %lu, plus 4 clears %lu\n", row, f->slots ? "bytes" : "planes", (unsigned long)c[3], (unsigned long)c[4]);
     {
         /* the core itself: a dependent multiply-add chain, independent adds, and loads from the stack */
         volatile uint32_t sink;
@@ -334,7 +347,7 @@ static bool jpeg_ready(void)
 }
 
 /* Re-codes a frame into a free buffer and queues it for the panel; false if it didn't fit. */
-static bool jpeg_frame(const hz_mode *m, const uint8_t *slots, int nslots)
+static bool jpeg_frame(const hz_mode *m, const hz_slots_t *src)
 {
     uint8_t q[64];
     q[0] = 1;
@@ -342,7 +355,7 @@ static bool jpeg_frame(const hz_mode *m, const uint8_t *slots, int nslots)
     int k;
     xQueueReceive(s_jfree, &k, portMAX_DELAY);
     const hz_opts jo = {.both = both};
-    s_jlen[k] = hz_jpeg_frame(m, slots, nslots, 1, q, q, s_jin[k], s_jin_cap, &jo);
+    s_jlen[k] = hz_jpeg_frame(m, src, 1, q, q, s_jin[k], s_jin_cap, &jo);
     s_jmode[k] = m;
     if (s_jlen[k] > s_jin_cap) {
         xQueueSend(s_jfree, &k, 0);
@@ -355,8 +368,7 @@ static bool jpeg_frame(const hz_mode *m, const uint8_t *slots, int nslots)
 /* loop=N: each frame's slots kept, then all re-coded and shown N times over, for the pipeline's rate */
 #define LOOP_FRAMES 4
 static int s_loop, s_ncached;
-static uint8_t *s_cached[LOOP_FRAMES];
-static int s_cached_n[LOOP_FRAMES];
+static hz_slots_t s_cached[LOOP_FRAMES];
 static const hz_mode *s_cached_m[LOOP_FRAMES];
 
 static void play_loop(void)
@@ -368,7 +380,7 @@ static void play_loop(void)
     int shown0 = s_jshown, n = 0;
     int64_t t0 = esp_timer_get_time();
     for (int r = 0; r < s_loop; ++r)
-        for (int i = 0; i < s_ncached; ++i) n += jpeg_frame(s_cached_m[i], s_cached[i], s_cached_n[i]);
+        for (int i = 0; i < s_ncached; ++i) n += jpeg_frame(s_cached_m[i], &s_cached[i]);
     /* the last ones through the engine */
     for (int k = 0; k < JBUFS; ++k) {
         int b;
@@ -377,7 +389,8 @@ static void play_loop(void)
     }
     int64_t dt = esp_timer_get_time() - t0;
     say("play: %d frames re-coded, %d shown in %lld ms: %.1f fps\n", n, s_jshown - shown0, dt / 1000, (s_jshown - shown0) * 1e6 / dt);
-    for (int i = 0; i < s_ncached; ++i) heap_caps_free(s_cached[i]);
+    for (int i = 0; i < s_ncached; ++i)
+        heap_caps_free((void *)s_cached[i].slots), heap_caps_free((void *)s_cached[i].hp), heap_caps_free((void *)s_cached[i].lp);
     s_ncached = 0;
 }
 
@@ -386,16 +399,23 @@ static int s_live, s_live_frames, s_live_dropped;
 static void on_frame(void *ctx, const hz_frame *f)
 {
     if (s_live) {
-        if (f->slots && jpeg_frame(f->mode, f->slots, f->nslots)) ++s_live_frames;
+        const hz_slots_t src = hz_frame_slots(f);
+        if ((f->slots || f->hp) && jpeg_frame(f->mode, &src)) ++s_live_frames;
         else ++s_live_dropped;
         return;
     }
-    if (s_loop && f->slots && s_ncached < LOOP_FRAMES) {
-        uint8_t *c = heap_caps_malloc((size_t)f->nslots, MALLOC_CAP_SPIRAM);
-        if (c) {
-            memcpy(c, f->slots, (size_t)f->nslots);
-            s_cached[s_ncached] = c, s_cached_n[s_ncached] = f->nslots, s_cached_m[s_ncached++] = f->mode;
+    if (s_loop && (f->slots || f->hp) && s_ncached < LOOP_FRAMES) {
+        hz_slots_t c = {NULL, NULL, NULL, f->nslots};
+        if (f->slots) {
+            uint8_t *b = heap_caps_malloc((size_t)f->nslots, MALLOC_CAP_SPIRAM);
+            if (b) memcpy(b, f->slots, (size_t)f->nslots), c.slots = b;
+        } else {
+            size_t bytes = ((size_t)2 * f->nslots + 31) / 32 * 4 + 12;
+            uint32_t *h = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM), *l = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+            if (h && l) memcpy(h, f->hp, bytes), memcpy(l, f->lp, bytes), c.hp = h, c.lp = l;
+            else heap_caps_free(h), heap_caps_free(l);
         }
+        if (c.slots || c.hp) s_cached[s_ncached] = c, s_cached_m[s_ncached++] = f->mode;
         return;
     }
     if (s_bench && f->index == 0) bench(f);

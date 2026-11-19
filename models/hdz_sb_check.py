@@ -21,20 +21,26 @@ TOP_RTL = RTL + ["hdz_sb.v", "async_fifo.v"]
 
 
 def parse_words(words):
-    """The bus words back into symbols: [t, hi, data, frame, special, off, n slots] and the slots as hex."""
-    syms, slots = [], []
+    """The bus words back into symbols: [t, hi, data, frame, special, off, n slots] and the slots as hex. Slot words
+    come in pairs, six slots' HP bit pairs (b0 b1) then their LP pairs (b2 b3), the first slot on top."""
+    syms, groups, half = [], [], None
     for w in words:
         kind, v = w >> 12, w & 0xFFF
         if kind == 1:
-            slots.append([v & 15, v >> 4 & 15, v >> 8])
+            if half is None:
+                half = v
+            else:
+                hp, lp, half = half, v, None
+                groups.append([(hp >> (11 - 2 * i) & 1) | (hp >> (10 - 2 * i) & 1) << 1 | (lp >> (11 - 2 * i) & 1) << 2
+                               | (lp >> (10 - 2 * i) & 1) << 3 for i in range(6)])
         elif kind == 2:
             t = v
         elif kind == 3:
-            n_last = v >> 1 & 3
-            flat = [x for sw in slots[:-1] for x in sw] + (slots[-1][:n_last] if slots else [])
+            n_last = v & 7
+            flat = [x for g in groups[:-1] for x in g] + (groups[-1][:n_last] if groups and n_last else [])
             syms.append(([t, v >> 11 & 1, v >> 10 & 1, v >> 9 & 1, v >> 8 & 1, v >> 3 & 31, len(flat)],
                          "".join(f"{x:x}" for x in flat)))
-            slots = []
+            groups = []
     return syms
 
 
