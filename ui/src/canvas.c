@@ -22,6 +22,20 @@ static uint16_t blend(uint16_t bg, uint16_t fg, int a)
     return (uint16_t)(r << 11 | g << 5 | b);
 }
 
+void canvas_blend(canvas_t *c, int x, int y, uint16_t color, int a)
+{
+    if (x < 0 || y < 0 || x >= c->w || y >= c->h || a <= 0) return;
+    uint16_t *p = &c->px[y * c->stride + x];
+    if (a >= 255) {
+        *p = color;
+        return;
+    }
+    int r = ((*p >> 11) * (255 - a) + (color >> 11) * a) / 255;
+    int g = (((*p >> 5) & 63) * (255 - a) + ((color >> 5) & 63) * a) / 255;
+    int b = ((*p & 31) * (255 - a) + (color & 31) * a) / 255;
+    *p = (uint16_t)(r << 11 | g << 5 | b);
+}
+
 static void blit(canvas_t *c, const uint8_t *bits, const font_glyph_t *g, int x0, int y0, uint16_t color)
 {
     int stride = (g->w + 1) / 2;
