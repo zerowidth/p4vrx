@@ -152,7 +152,7 @@ The RTL takes a bin every two clocks: each multiplier serves two stages, one in 
 
 ### Stage B in the HDZero image
 
-`hdz_top` (build 8) runs stage B (`fpga/rtl/hdz_sb.v`) and drops the CP detector and the 40 MHz spectra bus to make room.
+`hdz_top` (build 9) runs stage B (`fpga/rtl/hdz_sb.v`) and drops the CP detector and the 40 MHz spectra bus to make room.
 
 - The front end gives stage B its bins on `clk40`: each bin times G[k] A >> 9 to 12 bits, in the FFT's order, with the symbol's window offset mod 1024 and its resync flag (`hdz_front.v`'s `sb_*` port, bit for bit with the model: `models/hdz_front_check.py`).
 - Stage B runs on 67.5 MHz, the free CLKOUTD of the 27 MHz PLL, so a symbol is 2,640 of its clocks against at most 2,038 busy. Async FIFOs carry the bins in and the bus words out.
@@ -160,16 +160,19 @@ The RTL takes a bin every two clocks: each multiplier serves two stages, one in 
 
 | D13..D12 | D11..D0 |
 | --- | --- |
-| 01 | three slots, the first in D3..D0 |
+| 01 | in pairs: six slots' HP bit pairs (b0 b1), then their LP pairs (b2 b3), the first slot in D11..D10 |
 | 10 | the symbol's count, after its slots |
-| 11 | training, data, frame start, special, the pilot offset (5 bits), slots in the last slot word (2 bits: 0 none, 3 full), 0 |
+| 11 | training, data, frame start, special, the pilot offset (5 bits), slots in the last pair (3 bits: 0 none, 1-5, 6 full) |
 | 00 | idle |
+
+The P4 appends each symbol's pairs to two bit planes, HP and LP, so a block's bits (its HP pairs, then its LP pairs, section 7.4's order) are two runs it copies with shifts, rather than a de-interleave a slot at a time (build 8 sent three whole slots a word; [the de-interleave note](experiments/2026-11-19-fpga-deinterleave.md)).
 
 About 280 words a data symbol, 7.2M words a second, half the bus.
 
 - 0x2b bit 0 is set (sticky) if a symbol arrived while stage B was still on the last; 0x2c-0x2d count the symbols it has worked.
 - 0x2e is the whole-bin carrier offset stage B reads its bins at, signed, -1 at power-up. The 2026-11-04 VTX sat at -1, the event's at +1 ([the event captures](experiments/2026-11-18-event-captures.md)); at the wrong offset no frame decodes.
-- `hdzrx/slots.c` (`hz_receive_slots`) assembles frames from the words as the model's `assemble()` does and decodes them, on the Mac (`hdzrx_host --slots FILE`) and the P4 (`iq grab N slots`, `hdz decode src=slots`).
+- `hdzrx/slots.c` (`hz_receive_slots`) assembles frames from the words as the model's `assemble()` does, as the two planes, and decodes them, on the Mac (`hdzrx_host --slots FILE`) and the P4 (`iq grab N slots`, `hdz decode src=slots`; build 9 or later).
+- Build 9 sits at nextpnr's edge (74% LUT4): of seeds 2-6 only 3 places and meets timing, which `hdz_top.seed` pins.
 
 `models/hdz_sb_check.py --top` runs `hdz_sb.v` with its clock crossings and bus words in iverilog: 900 symbols of 191225 bit for bit (`--kshift=N` for another offset), and the C receiver on its words gives frame 0 slot for slot as the model's, which decodes to the picture (with the speckle of the bins batch decoding would conceal).
 
