@@ -120,22 +120,31 @@ static int s_sx0[360], s_sx1[360], s_sx_w;
 
 static inline uint8_t expand(int v, int at) { v = (v * 74711 + (at << 16) + 32768) >> 16; return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
 
+/* expand() by table: luma 128 + v and chroma v for v in [-512, 511], clamped past that */
+static uint8_t s_ey[1024], s_ec[1024];
+
+static inline uint8_t ey(int v) { v += 512 - 128; return s_ey[v < 0 ? 0 : v > 1023 ? 1023 : v]; }
+static inline uint8_t ec(int v) { v += 512; return s_ec[v < 0 ? 0 : v > 1023 ? 1023 : v]; }
+
+static int s_half;
+
 static void row_out(void *ctx, const hz_mode *m, int row, const int16_t *y, const int16_t *cb, const int16_t *cr)
 {
     uint8_t *frame = s_frame[s_wr];
-    const int W = 16 * m->cols, CW = 8 * m->cols, H = 8 * m->rows, rows = m->wide ? 354 : 480, top = (480 - rows) / 2;
+    const int b = s_half ? 4 : 8, W = 2 * b * m->cols, CW = b * m->cols, H = b * m->rows, rows = m->wide ? 354 : 480, top = (480 - rows) / 2;
     if (s_sx_w != W) {
         for (int p = 0; p < 360; ++p) s_sx0[p] = 2 * p * W / 720, s_sx1[p] = (2 * p + 1) * W / 720;
+        for (int v = 0; v < 1024; ++v) s_ey[v] = expand(v - 512, 129), s_ec[v] = expand(v - 512, 128);
         s_sx_w = W;
     }
-    /* the output lines whose nearest coded line is in this row's 8 */
-    for (int yo = top + (8 * row * rows + H - 1) / H; yo < top + rows && (yo - top) * H / rows < 8 * row + 8; ++yo) {
-        int l = (yo - top) * H / rows - 8 * row;
+    /* the output lines whose nearest coded line is in this row's b */
+    for (int yo = top + (b * row * rows + H - 1) / H; yo < top + rows && (yo - top) * H / rows < b * row + b; ++yo) {
+        int l = (yo - top) * H / rows - b * row;
         const int16_t *yl = y + l * W, *c = (yo & 1 ? cr : cb) + l * CW;
         uint8_t *o = frame + yo * 1080;
         for (int p = 0; p < 360; ++p, o += 3) {
             int a = s_sx0[p], b = s_sx1[p];
-            o[0] = expand(c[a / 2], 128), o[1] = expand(yl[a] - 128, 129), o[2] = expand(yl[b] - 128, 129);
+            o[0] = ec(c[a >> 1]), o[1] = ey(yl[a]), o[2] = ey(yl[b]);
         }
     }
 }
@@ -216,7 +225,7 @@ static void run(int frames, size_t window, int conceal)
     if (n > window) n = window;
     size_t used = ((const uint8_t *)raw - buf) + (n * 2 + 127) / 128 * 128;
     hz_opts o = {.dump = dump, .want = want, .alloc = alloc, .alloc_fast = s_words == IQ_SLOTS ? alloc_strip : alloc_fast, .release = heap_caps_free, .now_us = now_us, .yield = yield, .both = both,
-                 .row_out = frames_ready() ? row_out : NULL,
+                 .row_out = frames_ready() ? row_out : NULL, .half = s_half,
                  .max_frames = frames, .no_conceal = !conceal,
                  .mode = s_mode[0] ? s_mode : NULL, .ref_runs = s_ref_runs, .no_gap = s_no_gap, .force = s_force};
     if (used < cap) o.y_buf = (hz_cf *)(buf + used), o.y_cap = (cap - used) / sizeof(hz_cf);
@@ -283,7 +292,7 @@ static void upload(size_t n)
 }
 
 /* hdz upload N | hdz run [frames=N] [window=N] [conceal=0|1] [dump=all|a,b] [show=0|1]
- * [mode=720p60|540p90|1080p30|960x720p60, else detected] [runs=hdzrx|ref] [gap=0|1] [force=1: decode under CP 1.8x] [src=nano|slots: the buffer holds the Nano's spectra or stage B's slots] | hdz decode [samples] [same
+ * [mode=720p60|540p90|1080p30|960x720p60, else detected] [runs=hdzrx|ref] [gap=0|1] [force=1: decode under CP 1.8x] [src=nano|slots: the buffer holds the Nano's spectra or stage B's slots] [half=1: slots at half size] [bench=1: time a row] | hdz decode [samples] [same
  * options, and wide=1 for the C5's wide filter] | hdz show off. The first frame stays on the LCD until hdz show off. */
 bool hdzdec_command(int argc, char **argv)
 {
@@ -304,7 +313,7 @@ bool hdzdec_command(int argc, char **argv)
     s_dump = "";
     s_show = true;
     s_mode[0] = 0;
-    s_ref_runs = s_no_gap = s_force = s_words = s_bench = 0;
+    s_ref_runs = s_no_gap = s_force = s_words = s_bench = s_half = 0;
     for (int i = first; i < argc; ++i) {
         if (!strncmp(argv[i], "frames=", 7)) frames = atoi(argv[i] + 7);
         else if (!strncmp(argv[i], "window=", 7)) window = strtoul(argv[i] + 7, NULL, 10);
@@ -317,6 +326,7 @@ bool hdzdec_command(int argc, char **argv)
         else if (!strncmp(argv[i], "gap=", 4)) s_no_gap = !atoi(argv[i] + 4);
         else if (!strncmp(argv[i], "force=", 6)) s_force = atoi(argv[i] + 6);
         else if (!strncmp(argv[i], "bench=", 6)) s_bench = atoi(argv[i] + 6);
+        else if (!strncmp(argv[i], "half=", 5)) s_half = atoi(argv[i] + 5);
         else if (!strncmp(argv[i], "src=", 4)) s_words = !strcmp(argv[i] + 4, "nano") ? IQ_SPECTRA : !strcmp(argv[i] + 4, "slots") ? IQ_SLOTS : IQ_RAW;
     }
     if (strcmp(sub, "decode")) {
