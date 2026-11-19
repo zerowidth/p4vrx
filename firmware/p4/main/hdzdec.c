@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
@@ -150,8 +151,41 @@ static bool frames_ready(void)
     return true;
 }
 
+static int s_bench;
+
+/* One row of records (the middle one) decoded again and again from internal RAM: cycles a record to unpack the terms
+ * alone, with the 8x8 IDCT, and with the 4x4 one. */
+static void bench(const hz_frame *f)
+{
+    const hz_mode *m = f->mode;
+    const int rec = 2 * m->luma + 2 * m->chroma, row = m->rows / 2, reps = 20;
+    uint8_t *slots = heap_caps_malloc((size_t)rec * m->cols, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    int16_t *strip = heap_caps_malloc(256 * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (!slots || !strip) {
+        say("err bench: no internal RAM\n");
+        heap_caps_free(slots), heap_caps_free(strip);
+        return;
+    }
+    memcpy(slots, f->slots + (size_t)rec * m->cols * row, (size_t)rec * m->cols);
+    uint32_t c[5];
+    const int sizes[5] = {0, 8, 4, -1, -2};
+    for (int k = 0; k < 5; ++k) {
+        hz_bench_row(m, slots, sizes[k], 1, strip);
+        uint32_t t0 = esp_cpu_get_cycle_count();
+        hz_bench_row(m, slots, sizes[k], reps, strip);
+        c[k] = (esp_cpu_get_cycle_count() - t0) / (reps * m->cols);
+    }
+    say("bench row %d: block bits %lu, plus 4 clears %lu\n", row, (unsigned long)c[3], (unsigned long)c[4]);
+    say("bench row %d: cycles a record: terms %lu, 8x8 %lu, 4x4 %lu; a frame on one core at %d MHz: %.1f, %.1f, %.1f ms\n", row,
+        (unsigned long)c[0], (unsigned long)c[1], (unsigned long)c[2], CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        c[0] * (double)m->rows * m->cols / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ / 1e3, c[1] * (double)m->rows * m->cols / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ / 1e3,
+        c[2] * (double)m->rows * m->cols / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ / 1e3);
+    heap_caps_free(slots), heap_caps_free(strip);
+}
+
 static void on_frame(void *ctx, const hz_frame *f)
 {
+    if (s_bench && f->index == 0) bench(f);
     if (s_show && f->index == 0) {
         if (f->y) to_lcd(f);
         else lcd_still(s_frame[s_wr]), s_wr ^= 1;
@@ -270,7 +304,7 @@ bool hdzdec_command(int argc, char **argv)
     s_dump = "";
     s_show = true;
     s_mode[0] = 0;
-    s_ref_runs = s_no_gap = s_force = s_words = 0;
+    s_ref_runs = s_no_gap = s_force = s_words = s_bench = 0;
     for (int i = first; i < argc; ++i) {
         if (!strncmp(argv[i], "frames=", 7)) frames = atoi(argv[i] + 7);
         else if (!strncmp(argv[i], "window=", 7)) window = strtoul(argv[i] + 7, NULL, 10);
@@ -282,6 +316,7 @@ bool hdzdec_command(int argc, char **argv)
         else if (!strncmp(argv[i], "runs=", 5)) s_ref_runs = !strcmp(argv[i] + 5, "ref");
         else if (!strncmp(argv[i], "gap=", 4)) s_no_gap = !atoi(argv[i] + 4);
         else if (!strncmp(argv[i], "force=", 6)) s_force = atoi(argv[i] + 6);
+        else if (!strncmp(argv[i], "bench=", 6)) s_bench = atoi(argv[i] + 6);
         else if (!strncmp(argv[i], "src=", 4)) s_words = !strcmp(argv[i] + 4, "nano") ? IQ_SPECTRA : !strcmp(argv[i] + 4, "slots") ? IQ_SLOTS : IQ_RAW;
     }
     if (strcmp(sub, "decode")) {

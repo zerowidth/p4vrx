@@ -65,24 +65,37 @@ static const int32_t LUMA_STEP[7] = {0, STEP(4.1f), STEP(8.2f), STEP(4.1f), STEP
 static const int32_t CHROMA_STEP[8] = {STEP(12.2f), STEP(8.4f), STEP(8.4f), STEP(8.4f), STEP(4.1f), STEP(4.1f), STEP(4.1f), STEP(4.1f)};
 static inline int32_t scaled(int v, int32_t step, int shift) { return (v * step * (1 << shift) + 128) >> 8; }
 
-/* Fields MSB first; bits past the block's end read as 0 (the cut rule, section 8.4). */
+/* Fields MSB first, packed 32 to a word; bits past the block's end read as 0 (the cut rule, section 8.4). p counts the
+ * bits read, n the block's. */
 typedef struct {
-    uint8_t b[4 * MAX_BLOCK];
+    uint32_t w[(4 * MAX_BLOCK + 31) / 32 + 2];
     int n, p;
 } bits_t;
 
-static int rd(bits_t *r, int w)
+static inline int rd(bits_t *r, int w)
 {
-    int v = 0;
-    for (int i = 0; i < w; ++i, ++r->p) v = (v << 1) | (r->p < r->n ? r->b[r->p] : 0);
-    return v;
+    if (!w) return 0;
+    int i = r->p >> 5, o = r->p & 31;
+    if (i > (int)(sizeof r->w / sizeof r->w[0]) - 2) return r->p += w, 0;
+    uint32_t x = r->w[i] << o;
+    if (o + w > 32) x |= r->w[i + 1] >> (32 - o);
+    r->p += w;
+    return (int)(x >> (32 - w));
 }
 
-/* Section 7.4: HP bits (b0, b1) of each slot, then LP bits (b2, b3) of each slot. */
+/* Section 7.4: HP bits (b0, b1) of each slot, then LP bits (b2, b3) of each slot, b0 and b2 first. */
 static void block_bits(const uint8_t *slots, int n, bits_t *r)
 {
-    for (int i = 0; i < n; ++i) r->b[2 * i] = slots[i] & 1, r->b[2 * i + 1] = slots[i] >> 1 & 1;
-    for (int i = 0; i < n; ++i) r->b[2 * n + 2 * i] = slots[i] >> 2 & 1, r->b[2 * n + 2 * i + 1] = slots[i] >> 3 & 1;
+    static const uint8_t REV2[4] = {0, 2, 1, 3};
+    uint32_t acc = 0;
+    int have = 0, k = 0;
+    for (int half = 0; half < 2; ++half)
+        for (int i = 0; i < n; ++i) {
+            acc = acc << 2 | REV2[(slots[i] >> (2 * half)) & 3];
+            if ((have += 2) == 32) r->w[k++] = acc, acc = 0, have = 0;
+        }
+    r->w[k] = have ? acc << (32 - have) : 0;
+    r->w[k + 1] = r->w[k + 2] = 0;
     r->n = 4 * n, r->p = 0;
 }
 
@@ -206,6 +219,28 @@ static void idct4(int32_t X[8][8], int16_t *out, int stride)
     }
 }
 
+/* The 4x4 picture of a block, its top-left 4x4 terms through the 4-point orthonormal IDCT and halved, as libjpeg's
+ * scaled IDCT: a quarter of the pixels, each about the average of the 2x2 the full transform would give. */
+static const int16_t B4[4][4] = {{2896, 2896, 2896, 2896}, {3784, 1567, -1567, -3784}, {2896, -2896, -2896, 2896},
+                                 {1567, -3784, 3784, -1567}};
+
+static void idct_half(int32_t X[8][8], int16_t *out, int stride, int bias)
+{
+    int32_t t[4][4];
+    for (int u = 0; u < 4; ++u) {
+        int32_t a0 = X[u][0], a1 = X[u][1], a2 = X[u][2], a3 = X[u][3];
+        if (!(a1 | a2 | a3)) {
+            int32_t v = DESCALE(a0 * 2896, CB);
+            t[u][0] = t[u][1] = t[u][2] = t[u][3] = v;
+            continue;
+        }
+        for (int x = 0; x < 4; ++x) t[u][x] = DESCALE(a0 * B4[0][x] + a1 * B4[1][x] + a2 * B4[2][x] + a3 * B4[3][x], CB);
+    }
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
+            out[y * stride + x] = (int16_t)(DESCALE(t[0][x] * B4[0][y] + t[1][x] * B4[1][y] + t[2][x] * B4[2][y] + t[3][x] * B4[3][y], CB + 2) + bias);
+}
+
 static void idct(int32_t X[8][8], int16_t *out, int stride, int bias)
 {
     int32_t ws[8][8];
@@ -247,6 +282,7 @@ typedef struct {
     int16_t *Y, *Cb, *Cr;
     uint8_t *missing;
     const hz_opts *o;
+    int s;   /* pixels a block side: 8, or 4 for the half-size picture */
 } rows_job;
 
 /* A record that can't be decoded: a slot not sent (the gap rule), or with concealment a header slot on a noisy bin. */
@@ -265,28 +301,29 @@ static int bad_record(const rows_job *j, int row, int col)
 static void decode_record(const rows_job *j, int row, int col, int16_t *yb, int W, int16_t *cbb, int16_t *crb, int CW)
 {
     const hz_mode *m = j->m;
-    const int L = m->luma, C = m->chroma;
+    const int L = m->luma, C = m->chroma, h = j->s == 4;
     const uint8_t *rs = j->slots + (2 * L + 2 * C) * (m->cols * row + col);
     bits_t r;
     int32_t X[8][8];
     for (int blk = 0; blk < 2; ++blk) {
         block_bits(rs + blk * L, L, &r);
         luma_coeffs(&r, X);
-        idct(X, yb + 8 * blk, W, 128);
+        if (h) idct_half(X, yb + 4 * blk, W, 128);
+        else idct(X, yb + 8 * blk, W, 128);
     }
-    block_bits(rs + 2 * L, C, &r);
-    chroma_coeffs(&r, X);
-    idct4(X, cbb, CW);
-    block_bits(rs + 2 * L + C, C, &r);
-    chroma_coeffs(&r, X);
-    idct4(X, crb, CW);
+    for (int k = 0; k < 2; ++k) {
+        block_bits(rs + 2 * L + k * C, C, &r);
+        chroma_coeffs(&r, X);
+        if (h) idct_half(X, k ? crb : cbb, CW, 0);
+        else idct4(X, k ? crb : cbb, CW);
+    }
 }
 
-static void fill_record(int16_t *yb, int W, int16_t *cbb, int16_t *crb, int CW)
+static void fill_record(int16_t *yb, int W, int16_t *cbb, int16_t *crb, int CW, int s)
 {
-    for (int y = 0; y < 8; ++y) {
-        for (int x = 0; x < 16; ++x) yb[y * W + x] = 128;
-        memset(cbb + y * CW, 0, 16), memset(crb + y * CW, 0, 16);
+    for (int y = 0; y < s; ++y) {
+        for (int x = 0; x < 2 * s; ++x) yb[y * W + x] = 128;
+        memset(cbb + y * CW, 0, (size_t)s * 2), memset(crb + y * CW, 0, (size_t)s * 2);
     }
 }
 
@@ -309,37 +346,66 @@ static void decode_rows(void *p)
             int16_t *yb = j->Y + 8 * row * W + 16 * col, *cbb = j->Cb + 8 * row * CW + 8 * col, *crb = j->Cr + 8 * row * CW + 8 * col;
             int bad = bad_record(j, row, col);
             j->missing[row * m->cols + col] = (uint8_t)bad;
-            if (bad) fill_record(yb, W, cbb, crb, CW);
+            if (bad) fill_record(yb, W, cbb, crb, CW, 8);
             else decode_record(j, row, col, yb, W, cbb, crb, CW);
         }
 }
 
 /* Records of rows [row0, row1) a row at a time into a strip (in fast memory if o->alloc_fast finds some), each
- * handed to o->row_out. A missing record takes the
- * nearest decodable one above it in its column, decoded again: the same as concealing row by row. */
+ * handed to o->row_out: s lines, Y 2 s cols wide, Cb and Cr s cols. A missing record takes the nearest decodable one
+ * above it in its column, decoded again: the same as concealing row by row. */
 static void decode_strips(void *p)
 {
     const rows_job *j = p;
     const hz_mode *m = j->m;
-    const int W = 16 * m->cols, CW = 8 * m->cols;
-    const size_t bytes = (size_t)(8 * W + 16 * CW) * sizeof(int16_t);
+    const int s = j->s, W = 2 * s * m->cols, CW = s * m->cols;
+    const size_t bytes = (size_t)(s * W + 2 * s * CW) * sizeof(int16_t);
     void *(*al)(size_t) = j->o->alloc_fast ? j->o->alloc_fast : j->o->alloc;
     int16_t *cur = al ? al(bytes) : NULL;
     if (!cur) cur = j->o->alloc ? j->o->alloc(bytes) : malloc(bytes);
     if (!cur) return;
     for (int row = j->row0; row < j->row1; ++row) {
         for (int col = 0; col < m->cols; ++col) {
-            int16_t *yb = cur + 16 * col, *cbb = cur + 8 * W + 8 * col, *crb = cur + 8 * W + 8 * CW + 8 * col;
+            int16_t *yb = cur + 2 * s * col, *cbb = cur + s * W + s * col, *crb = cur + s * W + s * CW + s * col;
             int r = row;
             while (r >= 0 && bad_record(j, r, col)) --r;
             j->missing[row * m->cols + col] = r != row;
             if (r >= 0) decode_record(j, r, col, yb, W, cbb, crb, CW);
-            else fill_record(yb, W, cbb, crb, CW);
+            else fill_record(yb, W, cbb, crb, CW, s);
         }
-        j->o->row_out(j->o->ctx, m, row, cur, cur + 8 * W, cur + 8 * W + 8 * CW);
+        j->o->row_out(j->o->ctx, m, row, cur, cur + s * W, cur + s * W + s * CW);
     }
     if (j->o->release) j->o->release(cur);
     else free(cur);
+}
+
+/* One row of records decoded `reps` times, each into the same record-sized `strip` (256 int16 in fast memory): s 8 or
+ * 4, or 0 to unpack the terms without an IDCT. For timing the codec's parts on a device. */
+void hz_bench_row(const hz_mode *m, const uint8_t *row_slots, int s, int reps, int16_t *strip)
+{
+    const int s0 = s;
+    if (s < 0) s = 0;
+    rows_job j = {.m = m, .slots = row_slots, .nslots = (2 * m->luma + 2 * m->chroma) * m->cols, .s = s ? s : 8};
+    const int W = 2 * j.s, CW = j.s, L = m->luma, C = m->chroma;
+    for (int k = 0; k < reps; ++k)
+        for (int col = 0; col < m->cols; ++col) {
+            if (s) {
+                decode_record(&j, 0, col, strip, W, strip + j.s * W, strip + j.s * W + j.s * CW, CW);
+                continue;
+            }
+            const uint8_t *rs = row_slots + (2 * L + 2 * C) * col;
+            bits_t r;
+            int32_t X[8][8];
+            if (s0 < 0) {
+                for (int b = 0; b < 2; ++b) block_bits(rs + b * L, L, &r), strip[0] += (int16_t)r.w[0];
+                for (int b = 0; b < 2; ++b) block_bits(rs + 2 * L + b * C, C, &r), strip[0] += (int16_t)r.w[0];
+                if (s0 == -2) memset(X, 0, sizeof X), memset(X, 0, sizeof X), memset(X, 0, sizeof X), memset(X, 0, sizeof X), strip[1] += (int16_t)X[1][1];
+                continue;
+            }
+            for (int b = 0; b < 2; ++b) block_bits(rs + b * L, L, &r), luma_coeffs(&r, X);
+            for (int b = 0; b < 2; ++b) block_bits(rs + 2 * L + b * C, C, &r), chroma_coeffs(&r, X);
+            strip[0] += (int16_t)X[0][0];
+        }
 }
 
 /* Records with a luma header slot on a noisy bin are concealed with the record above, as hdzrx does: the picture
@@ -351,7 +417,7 @@ int hz_decode_picture(const hz_mode *m, const uint8_t *slots, int nslots, int co
 {
     const int W = 16 * m->cols, CW = 8 * m->cols, half = m->rows / 2;
     const int strips = o && o->row_out && !Y;
-    rows_job a = {m, slots, nslots, conceal, 0, half, Y, Cb, Cr, missing, o}, b = a;
+    rows_job a = {m, slots, nslots, conceal, 0, half, Y, Cb, Cr, missing, o, strips && o->half ? 4 : 8}, b = a;
     b.row0 = half, b.row1 = m->rows;
     void (*fn)(void *) = strips ? decode_strips : decode_rows;
     if (o && o->both) o->both(fn, &a, &b);

@@ -70,9 +70,11 @@ typedef struct {
     int stream;
     /* Runs fn(a) and fn(b) at once, on two cores, and returns when both have; NULL: one after the other. */
     void (*both)(void (*fn)(void *), void *a, void *b);
-    /* If set, the codec hands out each row of records (8 lines) as it's done, from either core, instead of filling
-     * the frame's planes, which are then NULL: y W wide, cb and cr W / 2, the 8 lines of each one after another. */
+    /* If set, the codec hands out each row of records (8 lines, 4 with half) as it's done, from either core, instead
+     * of filling the frame's planes, which are then NULL: y W wide, cb and cr W / 2, its lines one after another. */
     void (*row_out)(void *ctx, const hz_mode *m, int row, const int16_t *y, const int16_t *cb, const int16_t *cr);
+    /* 1: with row_out, the half-size picture, each block's 4x4 low terms through a 4-point IDCT (480x360 at 720p). */
+    int half;
 } hz_opts;
 
 enum { HZ_T_LOAD, HZ_T_RESAMPLE, HZ_T_SYNC, HZ_T_WHOLE_BIN, HZ_T_RUNS, HZ_T_EQUALIZE, HZ_T_STREAM, HZ_T_CODEC, HZ_T_N };
@@ -139,5 +141,6 @@ void hz_row_rgb(const int16_t *y, const int16_t *cb, const int16_t *cr, int code
 
 /* Internal, shared between phy.c and codec.c. */
 void hz_fft(hz_cf *x);
+void hz_bench_row(const hz_mode *m, const uint8_t *row_slots, int s, int reps, int16_t *strip);
 int hz_decode_picture(const hz_mode *m, const uint8_t *slots, int nslots, int conceal, int16_t *Y, int16_t *Cb, int16_t *Cr,
                       uint8_t *missing, const hz_opts *o);
