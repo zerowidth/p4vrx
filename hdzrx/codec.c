@@ -171,6 +171,40 @@ static void chroma_coeffs(bits_t *r, int32_t X[8][8])
     y1 *= -7373, y2 *= -20995, y3 = y3 * -16069 + y5, y4 = y4 * -3196 + y5;                                           \
     o0 += y1 + y3, o1 += y2 + y4, o2 += y2 + y3, o3 += y1 + y4;
 
+/* Chroma: at most the first 8 zigzag terms, so rows and columns 4-7 are zero and drop out of both passes. */
+static void idct4(int32_t X[8][8], int16_t *out, int stride)
+{
+    int32_t ws[8][4];
+    for (int c = 0; c < 4; ++c) {
+        if (!(X[1][c] | X[2][c] | X[3][c])) {
+            int32_t dc = X[0][c] * (1 << P1);
+            for (int r = 0; r < 8; ++r) ws[r][c] = dc;
+            continue;
+        }
+        IDCT_1D(X[0][c], X[1][c], X[2][c], X[3][c], 0, 0, 0, 0)
+        const int n = CB - P1;
+        ws[0][c] = DESCALE(a10 + o3, n), ws[7][c] = DESCALE(a10 - o3, n);
+        ws[1][c] = DESCALE(a11 + o2, n), ws[6][c] = DESCALE(a11 - o2, n);
+        ws[2][c] = DESCALE(a12 + o1, n), ws[5][c] = DESCALE(a12 - o1, n);
+        ws[3][c] = DESCALE(a13 + o0, n), ws[4][c] = DESCALE(a13 - o0, n);
+    }
+    const int n = CB + P1 + 5;
+    for (int y = 0; y < 8; ++y) {
+        const int32_t *w = ws[y];
+        int16_t *o = out + y * stride;
+        if (!(w[1] | w[2] | w[3])) {
+            int16_t v = (int16_t)DESCALE(w[0], P1 + 5);
+            for (int x = 0; x < 8; ++x) o[x] = v;
+            continue;
+        }
+        IDCT_1D(w[0], w[1], w[2], w[3], 0, 0, 0, 0)
+        o[0] = (int16_t)DESCALE(a10 + o3, n), o[7] = (int16_t)DESCALE(a10 - o3, n);
+        o[1] = (int16_t)DESCALE(a11 + o2, n), o[6] = (int16_t)DESCALE(a11 - o2, n);
+        o[2] = (int16_t)DESCALE(a12 + o1, n), o[5] = (int16_t)DESCALE(a12 - o1, n);
+        o[3] = (int16_t)DESCALE(a13 + o0, n), o[4] = (int16_t)DESCALE(a13 - o0, n);
+    }
+}
+
 static void idct(int32_t X[8][8], int16_t *out, int stride, int bias)
 {
     int32_t ws[8][8];
@@ -242,10 +276,10 @@ static void decode_rows(void *p)
             }
             block_bits(rec_slots + 2 * L, C, &r);
             chroma_coeffs(&r, X);
-            idct(X, cbb, CW, 0);
+            idct4(X, cbb, CW);
             block_bits(rec_slots + 2 * L + C, C, &r);
             chroma_coeffs(&r, X);
-            idct(X, crb, CW, 0);
+            idct4(X, crb, CW);
         }
 }
 
