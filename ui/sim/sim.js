@@ -47,7 +47,6 @@ async function start() {
     ui.sim_set($("decoding").checked, $("locked").checked, Number($("level").value), usb, ui.sim_channel_mhz(), $("hdzero").checked);
     ui.sim_set_status($("console").checked, $("touch-off").checked, false, false);
     ui.sim_set_strip_left($("strip-left").checked);
-    ui.sim_set_picker($("spectrum").checked);
     ui.sim_set_hdzero(Number($("hdz-format").value), Number($("lq").value));
     $("level-out").textContent = $("level").value;
     $("lq-out").textContent = $("lq").value;

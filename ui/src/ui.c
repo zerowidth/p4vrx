@@ -47,12 +47,15 @@ typedef struct {
     int x, y, w, h, id;
 } button_t;
 
-/* Ids: the channel button, band b's tab as BUTTON_BAND + b, a band's channel n as BUTTON_CHANNEL + band * 8 + n. */
-enum { BUTTON_NONE = -1, BUTTON_TUNE = 0, BUTTON_BAND = 2, BUTTON_CHANNEL = 16 };
+/* Ids: the channel button, the switch between picker views, band b's tab as BUTTON_BAND + b, a band's channel n as
+ * BUTTON_CHANNEL + band * 8 + n. */
+enum { BUTTON_NONE = -1, BUTTON_TUNE = 0, BUTTON_VIEW = 1, BUTTON_BAND = 2, BUTTON_CHANNEL = 16 };
+
+typedef enum { PICKER_ROWS, PICKER_SPECTRUM } picker_t;
 
 static ui_state_t s_state;
 static screen_t s_screen;
-static ui_picker_t s_picker = UI_PICKER_ROWS;
+static picker_t s_picker = PICKER_ROWS;
 /* The band the rows picker shows, which may not be the tuned one. */
 static int s_pick_band;
 static int8_t s_history[HISTORY];
@@ -181,7 +184,7 @@ static bool touch_locked(void)
 #define SPEC_MHZ0 5632
 #define SPEC_MHZ1 5958
 #define SPEC_L_SHIFT 300
-#define SPEC_AXIS_H 30
+#define SPEC_AXIS_H 44
 #define SPEC_ROW_H ((UI_H - SPEC_AXIS_H - 6) / BAND_COUNT)
 /* A channel's bump reaches SPEC_HALF_MHZ either side of its centre, about an analog signal's occupied width. */
 #define SPEC_HALF_MHZ 17
@@ -210,9 +213,10 @@ static int buttons(button_t *out)
     band = band < 0 ? 0 : band;
     if (s_screen == SCREEN_MAIN) {
         out[n++] = (button_t){SX, 12, SW, 128, BUTTON_TUNE};
-    } else if (s_picker == UI_PICKER_ROWS) {
-        int gap = 8, bw = (UI_W - 24 - (BAND_COUNT - 1) * gap) / BAND_COUNT;
+    } else if (s_picker == PICKER_ROWS) {
+        int gap = 8, bw = (UI_W - 24 - ROWS_BAND_H - BAND_COUNT * gap) / BAND_COUNT;
         for (int b = 0; b < BAND_COUNT; ++b) out[n++] = (button_t){12 + b * (bw + gap), 12, bw, ROWS_BAND_H, BUTTON_BAND + b};
+        out[n++] = (button_t){UI_W - 12 - ROWS_BAND_H, 12, ROWS_BAND_H, ROWS_BAND_H, BUTTON_VIEW};
         int cw = (UI_W - 24 - 7 * gap) / 8;
         for (int i = 0; i < 8; ++i)
             out[n++] = (button_t){12 + i * (cw + gap), ROWS_CH_Y, cw, UI_H - 12 - ROWS_CH_Y, BUTTON_CHANNEL + s_pick_band * 8 + i};
@@ -229,6 +233,7 @@ static int buttons(button_t *out)
                 }
                 out[n++] = (button_t){x0, spec_row_y(b), x1 - x0, SPEC_ROW_H, BUTTON_CHANNEL + b * 8 + i};
             }
+        out[n++] = (button_t){4, 4, SPEC_X - 8, SPEC_AXIS_H - 8, BUTTON_VIEW};
     }
     return n;
 }
@@ -460,23 +465,27 @@ void ui_draw(canvas_t *c)
     button_t list[BAND_COUNT * 9];
     int n = buttons(list), ox = s_screen == SCREEN_PICKER ? 0 : s_strip_x;
     canvas_fill(c, 0, 0, c->w, c->h, BG);
-    for (int i = 0; i < n && !touch_locked() && !(s_screen == SCREEN_PICKER && s_picker == UI_PICKER_SPECTRUM); ++i)
-        draw_button(c, ox, &list[i]);
+    for (int i = 0; i < n && !touch_locked(); ++i)
+        if (!(s_screen == SCREEN_PICKER && s_picker == PICKER_SPECTRUM && list[i].id >= BUTTON_CHANNEL)) draw_button(c, ox, &list[i]);
     int band = band_of(s_state.channel);
     if (s_screen == SCREEN_MAIN) {
         text_in(c, ox, &list[0], &font_large, s_state.decoding ? s_state.channel : "--", FG);
         draw_status(c, 172);
         draw_history(c, 12, HISTORY_Y, c->w - 24, HISTORY_H);
         draw_icons(c, UI_H - 12 - icons_24.h);
-    } else if (s_picker == UI_PICKER_ROWS) {
+    } else if (s_picker == PICKER_ROWS) {
         for (int b = 0; b < BAND_COUNT; ++b)
             text_in(c, ox, &list[b], &font_medium, BAND_NAMES[b], b == s_pick_band ? FG : b == band ? CURRENT_EDGE : DIM);
-        for (int i = BAND_COUNT; i < n; ++i) {
+        const button_t *v = &list[BAND_COUNT];
+        canvas_icon(c, &icons_36, ICON_CHART_AREA, v->x + (v->w - icons_36.w) / 2, v->y + (v->h - icons_36.h) / 2, DIM);
+        for (int i = BAND_COUNT + 1; i < n; ++i) {
             number_in(c, ox, &list[i], list[i].id - BUTTON_CHANNEL, is_current(list[i].id) ? FG : DIM);
             draw_history_in(c, ox, &list[i]);
         }
     } else {
         draw_spectrum(c, list, n);
+        const button_t *v = &list[n - 1];
+        canvas_icon(c, &icons_24, ICON_TABLE_CELLS, v->x + (v->w - icons_24.w) / 2, v->y + (v->h - icons_24.h) / 2, DIM);
     }
 }
 
@@ -486,7 +495,7 @@ const char *ui_scan(void)
     int b = band_of(s_state.channel);
     (void)b;
     if (s_screen != SCREEN_PICKER) return NULL;
-    if (s_picker == UI_PICKER_SPECTRUM) return "all";
+    if (s_picker == PICKER_SPECTRUM) return "all";
     band[0] = BANDS[s_pick_band];
     return band;
 }
@@ -505,13 +514,7 @@ static void set_screen(screen_t screen)
 void ui_open(int screen)
 {
     set_screen(screen ? SCREEN_PICKER : SCREEN_MAIN);
-    s_dirty = true;
-}
-
-void ui_set_picker(ui_picker_t picker)
-{
-    if (picker == s_picker) return;
-    s_picker = picker;
+    if (screen) s_picker = screen == 2 ? PICKER_SPECTRUM : PICKER_ROWS;
     s_dirty = true;
 }
 
@@ -560,6 +563,8 @@ bool ui_touch(int x, int y, bool down, ui_action_t *out)
     if (!tapped) return false;
     if (pressed == BUTTON_TUNE && s_state.decoding) {
         set_screen(SCREEN_PICKER);
+    } else if (pressed == BUTTON_VIEW) {
+        s_picker = s_picker == PICKER_ROWS ? PICKER_SPECTRUM : PICKER_ROWS;
     } else if (pressed >= BUTTON_BAND && pressed < BUTTON_BAND + BAND_COUNT) {
         s_pick_band = pressed - BUTTON_BAND;
         for (int i = 0; i < 48; ++i)

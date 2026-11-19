@@ -61,10 +61,8 @@ void ui_drawn_rows(int *y0, int *y1);
 bool ui_touch(int x, int y, bool down, ui_action_t *out);
 /* What the open menu wants scanned, with decoding paused: NULL for nothing, a band's letter, or "all". */
 const char *ui_scan(void);
-/* Opens a screen as a tap would, for testing without touch: 0 the main strip, else the channel picker. */
+/* Opens a screen as a tap would, for testing without touch: 0 the main strip, 1 the channel picker's band and
+ * channel rows, 2 its spectrum of every channel. */
 void ui_open(int screen);
-/* The channel picker's look: a row of bands over the chosen band's channels, or every channel on a frequency axis. */
-typedef enum { UI_PICKER_ROWS, UI_PICKER_SPECTRUM } ui_picker_t;
-void ui_set_picker(ui_picker_t picker);
 /* A channel's frequency, such as R4's 5769, or 0 for a name that isn't one. */
 uint16_t ui_channel_mhz(const char *channel);
