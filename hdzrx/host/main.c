@@ -5,6 +5,7 @@
  *         [--words FILE: the Nano's symbol stream, as models/hdz_front.py writes it, instead of the capture]
  *         [--slots FILE: the Nano's stage B stream (fpga/rtl/hdz_sb.v) as the P4 captures it, instead of the capture]
  *         [--strips: with --slots, the codec's rows of records as the P4 takes them, put back into planes]
+ *         [--jpeg Q: each frame also as a baseline JPEG, AC terms quantised by Q, and at its coded width]
  *
  * Takes the first N samples (default 1,400,000, what the P4 decodes) after the capture's unsettled ones. */
 #include <stdio.h>
@@ -44,6 +45,8 @@ static int64_t now_us(void)
 }
 
 static FILE *s_frames;
+/* --jpeg Q: each frame also as fN.jpg (AC terms quantised by Q) and at its coded width as fN.coded.ppm */
+static int s_jpeg;
 /* --strips: the codec's rows of records put back into planes here, to check them against its own planes */
 static int16_t s_y[1920 * 1080], s_cb[960 * 1080], s_cr[960 * 1080];
 
@@ -71,6 +74,25 @@ static void on_frame(void *ctx, const hz_frame *f)
         fwrite(row, 1, (size_t)dw * 3, o);
     }
     fclose(o);
+    if (s_jpeg && f->slots) {
+        uint8_t q[64];
+        q[0] = 1;
+        for (int k = 1; k < 64; ++k) q[k] = (uint8_t)s_jpeg;
+        static uint8_t jpg[4 << 20];
+        size_t n = hz_jpeg_frame(f->mode, f->slots, f->nslots, 1, q, q, jpg, sizeof jpg);
+        snprintf(path, sizeof path, "%s/f%d.jpg", s_out, f->index);
+        FILE *j = fopen(path, "wb");
+        fwrite(jpg, 1, n < sizeof jpg ? n : sizeof jpg, j);
+        fclose(j);
+        snprintf(path, sizeof path, "%s/f%d.coded.ppm", s_out, f->index);
+        o = fopen(path, "wb");
+        fprintf(o, "P6 %d %d 255\n", f->width, f->height);
+        for (int y = 0; y < f->height; ++y) {
+            hz_row_rgb(Y + y * f->width, Cb + y * f->width / 2, Cr + y * f->width / 2, f->width, row, f->width);
+            fwrite(row, 1, (size_t)f->width * 3, o);
+        }
+        fclose(o);
+    }
     fprintf(s_frames, "%s{\"index\": %d, \"o0\": %d, \"rot\": %d, \"hp_zero_fraction\": %.4f, \"nslots\": %d, \"concealed\": %d, \"mode\": \"%s\", \"gap\": %d, \"specials\": [",
             f->index ? ", " : "", f->index, f->o0, f->rot, f->hp_zero_fraction, f->nslots, f->nmissing, f->mode->name, f->gap);
     for (int i = 0; i < f->nspecials; ++i) fprintf(s_frames, "%s%d", i ? ", " : "", f->specials[i]);
@@ -115,6 +137,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--words") && i + 1 < argc) s_words = argv[++i];
         else if (!strcmp(argv[i], "--slots") && i + 1 < argc) s_words = argv[++i], slots = 1;
         else if (!strcmp(argv[i], "--strips")) o.row_out = row_out;
+        else if (!strcmp(argv[i], "--jpeg") && i + 1 < argc) s_jpeg = atoi(argv[++i]);
     }
     char path[1024];
     snprintf(path, sizeof path, "%s.json", argv[1]);

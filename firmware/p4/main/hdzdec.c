@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "esp_cpu.h"
+#include "driver/jpeg_decode.h"
 #include "esp_heap_caps.h"
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
@@ -160,7 +161,53 @@ static bool frames_ready(void)
     return true;
 }
 
-static int s_bench;
+static int s_bench, s_jpeg;
+
+/* The frame re-coded as JPEG (AC terms quantised by s_jpeg), then decoded by the P4's JPEG engine: the time each takes. */
+static void jpeg_spike(const hz_frame *f)
+{
+    static jpeg_decoder_handle_t dec;
+    static uint8_t *in, *out;
+    static size_t in_cap, out_cap;
+    if (!dec) {
+        const jpeg_decode_engine_cfg_t ec = {.timeout_ms = 500};
+        if (jpeg_new_decoder_engine(&ec, &dec) != ESP_OK) {
+            say("err jpeg: no decoder engine\n");
+            return;
+        }
+        const jpeg_decode_memory_alloc_cfg_t ic = {.buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER};
+        const jpeg_decode_memory_alloc_cfg_t oc = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
+        in = jpeg_alloc_decoder_mem(512 * 1024, &ic, &in_cap);
+        out = jpeg_alloc_decoder_mem(1280 * 720 * 2, &oc, &out_cap);
+        if (!in || !out) {
+            say("err jpeg: no buffers\n");
+            return;
+        }
+    }
+    uint8_t q[64];
+    q[0] = 1;
+    for (int k = 1; k < 64; ++k) q[k] = (uint8_t)s_jpeg;
+    int64_t t0 = esp_timer_get_time();
+    size_t n = hz_jpeg_frame(f->mode, f->slots, f->nslots, 1, q, q, in, in_cap);
+    int64_t t1 = esp_timer_get_time();
+    if (n > in_cap) {
+        say("err jpeg: %u bytes, more than %u\n", (unsigned)n, (unsigned)in_cap);
+        return;
+    }
+    const jpeg_decode_cfg_t fmts[2] = {
+        {.output_format = JPEG_DECODE_OUT_FORMAT_YUV422},
+        {.output_format = JPEG_DECODE_OUT_FORMAT_RGB565, .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR, .conv_std = JPEG_YUV_RGB_CONV_STD_BT601}};
+    int64_t dt[2] = {-1, -1};
+    esp_err_t e[2];
+    for (int k = 0; k < 2; ++k) {
+        uint32_t got = 0;
+        int64_t a = esp_timer_get_time();
+        e[k] = jpeg_decoder_process(dec, &fmts[k], in, (uint32_t)n, out, (uint32_t)out_cap, &got);
+        dt[k] = esp_timer_get_time() - a;
+    }
+    say("jpeg frame %d: %u bytes, re-coded in %lld us; engine to YUV422 %lld us (%s), to RGB565 %lld us (%s)\n", f->index,
+        (unsigned)n, t1 - t0, dt[0], esp_err_to_name(e[0]), dt[1], esp_err_to_name(e[1]));
+}
 
 /* One row of records (the middle one) decoded again and again from internal RAM: cycles a record to unpack the terms
  * alone, with the 8x8 IDCT, and with the 4x4 one. */
@@ -195,6 +242,7 @@ static void bench(const hz_frame *f)
 static void on_frame(void *ctx, const hz_frame *f)
 {
     if (s_bench && f->index == 0) bench(f);
+    if (s_jpeg) jpeg_spike(f);
     if (s_show && f->index == 0) {
         if (f->y) to_lcd(f);
         else lcd_still(s_frame[s_wr]), s_wr ^= 1;
@@ -313,7 +361,7 @@ bool hdzdec_command(int argc, char **argv)
     s_dump = "";
     s_show = true;
     s_mode[0] = 0;
-    s_ref_runs = s_no_gap = s_force = s_words = s_bench = s_half = 0;
+    s_ref_runs = s_no_gap = s_force = s_words = s_bench = s_half = s_jpeg = 0;
     for (int i = first; i < argc; ++i) {
         if (!strncmp(argv[i], "frames=", 7)) frames = atoi(argv[i] + 7);
         else if (!strncmp(argv[i], "window=", 7)) window = strtoul(argv[i] + 7, NULL, 10);
@@ -327,6 +375,7 @@ bool hdzdec_command(int argc, char **argv)
         else if (!strncmp(argv[i], "force=", 6)) s_force = atoi(argv[i] + 6);
         else if (!strncmp(argv[i], "bench=", 6)) s_bench = atoi(argv[i] + 6);
         else if (!strncmp(argv[i], "half=", 5)) s_half = atoi(argv[i] + 5);
+        else if (!strncmp(argv[i], "jpeg=", 5)) s_jpeg = atoi(argv[i] + 5);
         else if (!strncmp(argv[i], "src=", 4)) s_words = !strcmp(argv[i] + 4, "nano") ? IQ_SPECTRA : !strcmp(argv[i] + 4, "slots") ? IQ_SLOTS : IQ_RAW;
     }
     if (strcmp(sub, "decode")) {
