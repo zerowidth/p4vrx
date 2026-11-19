@@ -14,47 +14,59 @@ static unsigned lanes14(uint16_t w)
     return ((w >> 1) & 0x7f) | (((w >> 9) & 0x7f) << 7);
 }
 
-int hz_slot_symbols(const uint16_t *w, size_t n, hz_slot_sym **symp, int *max, uint8_t *slots, size_t cap, size_t *used)
+int hz_slot_symbols(const uint16_t *w, size_t n, hz_slot_sym **symp, int *max)
 {
     hz_slot_sym *sym = *symp;
-    int ns = 0;
-    size_t at = 0, start = 0;
+    int ns = 0, nslots = 0;
+    size_t start = 0;
     unsigned t = 0;
     for (size_t i = 0; i < n; ++i) {
         unsigned d = lanes14(w[i]), kind = d >> 12, v = d & 0xfff;
         if (kind == 1) {
-            if (at + 3 <= cap) {
-                slots[at] = v & 15, slots[at + 1] = v >> 4 & 15, slots[at + 2] = v >> 8;
-                at += 3;
-            }
+            if (!nslots) start = i;
+            nslots += 3;
         } else if (kind == 2) {
             t = v;
         } else if (kind == 3) {
             /* the last slot word holds n_last slots (3: full; 0: there were none) */
             int n_last = v >> 1 & 3;
-            if (n_last && n_last < 3 && at >= 3) at -= 3 - n_last;
+            if (n_last && n_last < 3 && nslots >= 3) nslots -= 3 - n_last;
             if (ns == *max) {
                 hz_slot_sym *more = realloc(sym, (size_t)*max * 2 * sizeof *sym);
                 if (!more) return *symp = sym, -1;
                 sym = more, *max *= 2;
             }
-            {
-                hz_slot_sym *s = &sym[ns++];
-                s->t = t;
-                s->train = v >> 11 & 1;
-                s->data = v >> 10 & 1;
-                s->frame = v >> 9 & 1;
-                s->special = v >> 8 & 1;
-                s->off = v >> 3 & 31;
-                s->slot0 = start;
-                s->nslots = (int)(at - start);
-            }
-            start = at;
+            hz_slot_sym *s = &sym[ns++];
+            s->t = t;
+            s->train = v >> 11 & 1;
+            s->data = v >> 10 & 1;
+            s->frame = v >> 9 & 1;
+            s->special = v >> 8 & 1;
+            s->off = v >> 3 & 31;
+            s->slot0 = start;
+            s->nslots = nslots;
+            nslots = 0;
         }
     }
-    *used = at;
     *symp = sym;
     return ns;
+}
+
+/* A symbol's slots, one a byte, from its slot words (only slot and idle words come between its first and last). */
+static uint8_t *unpack(const uint16_t *w, const hz_slot_sym *s, uint8_t *out)
+{
+    int left = s->nslots;
+    for (size_t i = s->slot0; left > 0; ++i) {
+        unsigned d = lanes14(w[i]);
+        if (d >> 12 != 1) continue;
+        unsigned v = d & 0xfff;
+        out[0] = v & 15;
+        if (left > 1) out[1] = v >> 4 & 15;
+        if (left > 2) out[2] = v >> 8;
+        int k = left < 3 ? left : 3;
+        out += k, left -= k;
+    }
+    return out;
 }
 
 static int64_t now(const hz_opts *o) { return o->now_us ? o->now_us() : 0; }
@@ -66,14 +78,10 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
     /* a data symbol is about 280 words; the table grows if training symbols (2 words) crowd it */
     int max = (int)(n / 256) + 64;
     hz_slot_sym *sym = malloc((size_t)max * sizeof *sym);
-    size_t cap = n * 3;
-    uint8_t *all = o->alloc ? o->alloc(cap) : malloc(cap);
-    size_t used;
-    int ns = sym && all ? hz_slot_symbols(w, n, &sym, &max, all, cap, &used) : -1;
+    int ns = sym ? hz_slot_symbols(w, n, &sym, &max) : -1;
     int *runs = ns >= 0 ? malloc(((size_t)ns + 1) * sizeof *runs) : NULL;
     if (!runs) {
         free(sym);
-        if (o->release) o->release(all); else free(all);
         return -1;
     }
     info->us[HZ_T_STREAM] += now(o) - t0;
@@ -116,11 +124,9 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
                 if (f.nspecials < 32) f.specials[f.nspecials++] = u - b;
                 continue;
             }
-            memcpy(slots + total, all + sym[u].slot0, (size_t)sym[u].nslots);
-            total += (size_t)sym[u].nslots;
+            total = (size_t)(unpack(w, &sym[u], slots + total) - slots);
         }
-        memcpy(slots + total, all + sym[xi].slot0, (size_t)sym[xi].nslots);
-        total += (size_t)sym[xi].nslots;
+        total = (size_t)(unpack(w, &sym[xi], slots + total) - slots);
         /* 0/180 degrees: descrambled HP bits of a picture are mostly zero */
         long ones = 0;
         size_t s = 0;
@@ -150,6 +156,5 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
     }
     info->frames = frames;
     free(sym), free(runs);
-    if (o->release) o->release(all); else free(all);
     return frames;
 }

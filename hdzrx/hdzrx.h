@@ -125,12 +125,12 @@ int hz_symbol_run(const uint16_t *words, size_t n, int *off, int max, int *first
 typedef struct {
     unsigned t;          /* symbol count, 12 bits */
     int train, data, frame, special, off;
-    size_t slot0;
+    size_t slot0;        /* the word its first slot is in */
     int nslots;
 } hz_slot_sym;
-/* Its bus words (as the P4 captures them) to symbols and their slots, one a byte; *sym (malloc'd, *max long) grows
+/* Its bus words (as the P4 captures them) to symbols, each with where its slots are; *sym (malloc'd, *max long) grows
  * as needed. Returns the symbols found, or -1 if it couldn't grow. */
-int hz_slot_symbols(const uint16_t *words, size_t n, hz_slot_sym **sym, int *max, uint8_t *slots, size_t cap, size_t *used);
+int hz_slot_symbols(const uint16_t *words, size_t n, hz_slot_sym **sym, int *max);
 /* Frames from the stream, as models/hdz_stageb.py's assemble(), decoded. Returns frames decoded, or -1 on no memory. */
 int hz_receive_slots(const uint16_t *words, size_t n, const hz_opts *o, hz_info *info, hz_frame_cb cb, void *ctx);
 
