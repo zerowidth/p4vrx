@@ -86,8 +86,6 @@ module hdz_sb (
     reg out_wr = 0;
     reg [13:0] out_d = 0;
     wire [11:0] hp_n = {hp[9:0], slot[0], slot[1]}, lp_n = {lp[9:0], slot[2], slot[3]};
-    // a part-filled six, left-aligned
-    wire [3:0] pad = 4'd12 - {n6, 1'b0};
     always @(posedge clk) begin
         out_wr <= 0;
         if (slot_v) begin
@@ -108,12 +106,19 @@ module hdz_sb (
             out_d <= {2'b01, lp_word};
             lp_due <= 0;
         end else if (tail == 4) begin
-            out_wr <= 1;
-            out_d <= {2'b01, hp << pad};
-            tail <= 3;
+            // a part-filled six: zero pairs in until it's full, a clock each, then out as a whole one
+            if (n6 != 6) begin
+                hp <= {hp[9:0], 2'b00};
+                lp <= {lp[9:0], 2'b00};
+                n6 <= n6 + 1'd1;
+            end else begin
+                out_wr <= 1;
+                out_d <= {2'b01, hp};
+                tail <= 3;
+            end
         end else if (tail == 3) begin
             out_wr <= 1;
-            out_d <= {2'b01, lp << pad};
+            out_d <= {2'b01, lp};
             n6 <= 0;
             tail <= 2;
         end else if (tail == 2) begin

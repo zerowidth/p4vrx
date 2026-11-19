@@ -192,10 +192,11 @@ module hdz_sb_pass (
     // MAIN and PRE; ACC shares S0-S2
     reg signed [12:0] s1_xr = 0, s1_xi = 0;
     reg signed [15:0] s1_ir = 0, s1_ii = 0;       // 1/H; ACC: the turn by phi
-    reg signed [4:0] s1_e = 0, s2_e = 0, s3_e = 0;
+    reg signed [4:0] s1_e = 0, s2_e = 0;
+    reg [5:0] s3_sh = 0;              // e1's shift, 15 + the exponent (63 for -1: all sign)
     reg signed [16:0] s4_cr = 0, s4_ci = 0;
     reg signed [29:0] s2_k1 = 0, s2_k2 = 0, s2_k3 = 0;
-    reg signed [30:0] s3_rr = 0, s3_ri = 0;
+    reg signed [30:0] s3_ri = 0;
     reg signed [15:0] s4_e1r = 0, s4_e1i = 0;
     reg signed [16:0] s4_qr = 0, s4_qi = 0, s5_qr = 0, s5_qi = 0;    // PRE: q = e1 v
     reg signed [34:0] s5_k1 = 0, s5_k2 = 0, s5_k3 = 0;
@@ -277,8 +278,10 @@ module hdz_sb_pass (
 
     // the beat's stages hold still over both clocks, so each re/im pair shares one shifter: re on the first clock,
     // held, im on the second, both taken as the beat ends
-    wire signed [30:0] e1_in = ph ? s3_ri : s3_rr;
-    wire signed [15:0] e1_x = sat16(e1_in >>> (15 + s3_e));
+    // the shifter's input from a register, re as S3 loads and im the clock after, so the path starts at the shift
+    reg signed [30:0] e1_in = 0;
+    always @(posedge clk) e1_in <= ph ? s2_k1 - s2_k3 : s3_ri;
+    wire signed [15:0] e1_x = sat16(e1_in >>> s3_sh);
     reg signed [15:0] e1_rh = 0;
     always @(posedge clk) if (!ph) e1_rh <= e1_x;
     wire signed [15:0] e1_r = e1_rh, e1_i = e1_x;
@@ -345,9 +348,8 @@ module hdz_sb_pass (
             s2_k3 <= up[0];
             s2_e <= s1_e;
             // S2
-            s3_rr <= s2_k1 - s2_k3;
             s3_ri <= s2_k1 + s2_k2;
-            s3_e <= s2_e;
+            s3_sh <= s2_e == -5'sd16 ? 6'd63 : 6'd15 + {s2_e[4], s2_e};
             // S3: e1; PRE: q = e1 v
             s4_e1r <= e1_r;
             s4_e1i <= e1_i;
