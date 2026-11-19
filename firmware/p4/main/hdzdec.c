@@ -244,11 +244,11 @@ static void bench(const hz_frame *f)
 {
     const hz_mode *m = f->mode;
     const int rec = 2 * m->luma + 2 * m->chroma, row = m->rows / 2, reps = 20;
-    uint8_t *slots = heap_caps_malloc((size_t)rec * m->cols, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    int16_t *strip = heap_caps_malloc(256 * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (!slots || !strip) {
-        say("err bench: no internal RAM\n");
-        heap_caps_free(slots), heap_caps_free(strip);
+    /* on the console task's stack, which is internal RAM */
+    uint8_t slots[62 * 90];
+    int16_t strip[256];
+    if ((size_t)rec * m->cols > sizeof slots) {
+        say("err bench: mode too wide\n");
         return;
     }
     memcpy(slots, f->slots + (size_t)rec * m->cols * row, (size_t)rec * m->cols);
@@ -261,11 +261,26 @@ static void bench(const hz_frame *f)
         c[k] = (esp_cpu_get_cycle_count() - t0) / (reps * m->cols);
     }
     say("bench row %d: block bits %lu, plus 4 clears %lu\n", row, (unsigned long)c[3], (unsigned long)c[4]);
+    {
+        /* the core itself: a dependent multiply-add chain, independent adds, and loads from the stack */
+        volatile uint32_t sink;
+        uint32_t x = 1, y = 0, z = 0, t0 = esp_cpu_get_cycle_count();
+        for (int i = 0; i < 100000; ++i) x = x * 3 + (uint32_t)i;
+        uint32_t t1 = esp_cpu_get_cycle_count();
+        for (int i = 0; i < 100000; ++i) y += (uint32_t)i, z ^= (uint32_t)i << 1;
+        uint32_t t2 = esp_cpu_get_cycle_count(), s = 0;
+        for (int k = 0; k < 20; ++k)
+            for (int i = 0; i < (int)sizeof slots; ++i) s += slots[i];
+        uint32_t t3 = esp_cpu_get_cycle_count();
+        sink = x + y + z + s;
+        (void)sink;
+        say("bench core: mul-add chain %.2f, add pair %.2f cycles an iteration, byte loads %.2f cycles each\n",
+            (t1 - t0) / 1e5, (t2 - t1) / 1e5, (t3 - t2) / (20.0 * sizeof slots));
+    }
     say("bench row %d: cycles a record: terms %lu, 8x8 %lu, 4x4 %lu; a frame on one core at %d MHz: %.1f, %.1f, %.1f ms\n", row,
         (unsigned long)c[0], (unsigned long)c[1], (unsigned long)c[2], CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
         c[0] * (double)m->rows * m->cols / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ / 1e3, c[1] * (double)m->rows * m->cols / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ / 1e3,
         c[2] * (double)m->rows * m->cols / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ / 1e3);
-    heap_caps_free(slots), heap_caps_free(strip);
 }
 
 /* The JPEG pipeline: the cores re-code a frame into one of two buffers while a task of its own has the engine decode
