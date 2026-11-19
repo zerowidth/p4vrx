@@ -47,6 +47,7 @@ async function start() {
     ui.sim_set($("decoding").checked, $("locked").checked, Number($("level").value), usb, ui.sim_channel_mhz(), $("hdzero").checked);
     ui.sim_set_status($("console").checked, $("touch-off").checked, false, false);
     ui.sim_set_strip_left($("strip-left").checked);
+    ui.sim_set_picker($("spectrum").checked);
     ui.sim_set_hdzero(Number($("hdz-format").value), Number($("lq").value));
     $("level-out").textContent = $("level").value;
     $("lq-out").textContent = $("lq").value;
@@ -95,16 +96,27 @@ async function start() {
                ui.sim_channel_mhz(), $("hdzero").checked);
   }, 100);
 
-  // While a menu scans, fake each channel's level: the tuned channel at the slider's level, a neighbour a few dB
-  // under it, the rest noise around 22 dB; unscanned channels go back to unread.
+  // While a menu scans, fake each channel's level by its distance in frequency from the tuned channel: the tuned
+  // one at the slider's level, falling off over about 20 MHz into whatever overlaps it in any band, the rest noise
+  // around 22 dB. Unscanned channels go back to unread.
   const BANDS = "RABEFL";
+  const MHZ = [
+    [5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917],
+    [5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725],
+    [5733, 5752, 5771, 5790, 5809, 5828, 5847, 5866],
+    [5705, 5685, 5665, 5645, 5885, 5905, 5925, 5945],
+    [5740, 5760, 5780, 5800, 5820, 5840, 5860, 5880],
+    [5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621],
+  ];
   setInterval(() => {
     const scan = ui.sim_scan();
-    const tuned = BANDS.indexOf($("band").value) * 8 + Number($("number").value) - 1;
+    const tunedMhz = MHZ[BANDS.indexOf($("band").value)][Number($("number").value) - 1];
+    const strong = Number($("level").value) + 8;
     for (let i = 0; i < 48; ++i) {
       const band = Math.floor(i / 8);
       if (!scan || (scan !== 7 && band !== scan - 1)) { ui.sim_set_level(i, -128); continue; }
-      const base = i === tuned ? Number($("level").value) + 8 : Math.abs(i - tuned) === 1 ? 30 : 22;
+      const t = Math.min(1, Math.abs(MHZ[band][i % 8] - tunedMhz) / 22);
+      const base = Math.max(22, 22 + (strong - 22) * (1 - t * t) ** 2);
       ui.sim_set_level(i, Math.round(base + (Math.random() - 0.5) * 4));
     }
   }, 120);

@@ -71,6 +71,11 @@ EXPORT(sim_set_strip_left) void sim_set_strip_left(int left)
     ui_set_strip_left(left);
 }
 
+EXPORT(sim_set_picker) void sim_set_picker(int spectrum)
+{
+    ui_set_picker(spectrum ? UI_PICKER_SPECTRUM : UI_PICKER_ROWS);
+}
+
 EXPORT(sim_strip_x) int sim_strip_x(void)
 {
     return ui_strip_x();
