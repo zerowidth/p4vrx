@@ -776,7 +776,7 @@ static int decode_frame(rx_t *r, int fi, int a, int b, int nxt, const hz_mode *m
     r->info->us[HZ_T_STREAM] += now(r) - t0;
     t0 = now(r);
 
-    f.nmissing = hz_decode_picture(m, slots, nslots, !o->no_conceal, Y, Cb, Cr, missing);
+    f.nmissing = hz_decode_picture(m, slots, nslots, !o->no_conceal, Y, Cb, Cr, missing, o);
     f.slots = slots, f.nslots = nslots, f.y = Y, f.cb = Cb, f.cr = Cr, f.missing = missing;
     r->info->us[HZ_T_CODEC] += now(r) - t0;
     snprintf(name, sizeof name, "f%d.Y", fi);
@@ -1019,7 +1019,7 @@ static int stream_back_end(rx_t *rp, const hz_opts *o, hz_info *info, hz_frame_c
         snprintf(name, sizeof name, "f%d.slots", frames);
         dump(rp, name, slots, total);
         f.slots = slots, f.nslots = (int)total;
-        f.nmissing = hz_decode_picture(m, slots, (int)total, 0, Y, Cb, Cr, missing);
+        f.nmissing = hz_decode_picture(m, slots, (int)total, 0, Y, Cb, Cr, missing, rp->o);
         f.y = Y, f.cb = Cb, f.cr = Cr, f.missing = missing;
         if (cb) cb(ctx, &f);
         free(slots), free(Y), free(Cb), free(Cr), free(missing);

@@ -121,7 +121,7 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
         f.slots = slots, f.nslots = (int)total;
         int64_t t1 = now(o);
         info->us[HZ_T_STREAM] += t1 - t0;
-        f.nmissing = hz_decode_picture(m, slots, (int)total, !o->no_conceal, Y, Cb, Cr, missing);
+        f.nmissing = hz_decode_picture(m, slots, (int)total, !o->no_conceal, Y, Cb, Cr, missing, o);
         info->us[HZ_T_CODEC] += now(o) - t1;
         f.y = Y, f.cb = Cb, f.cr = Cr, f.missing = missing;
         char name[32];

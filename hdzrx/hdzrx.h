@@ -68,6 +68,8 @@ typedef struct {
     int causal;
     /* 1: hz_receive_symbols runs stage B as the Nano would, symbol by symbol (docs/hdzero-fpga.md). */
     int stream;
+    /* Runs fn(a) and fn(b) at once, on two cores, and returns when both have; NULL: one after the other. */
+    void (*both)(void (*fn)(void *), void *a, void *b);
 } hz_opts;
 
 enum { HZ_T_LOAD, HZ_T_RESAMPLE, HZ_T_SYNC, HZ_T_WHOLE_BIN, HZ_T_RUNS, HZ_T_EQUALIZE, HZ_T_STREAM, HZ_T_CODEC, HZ_T_N };
@@ -134,4 +136,4 @@ void hz_row_rgb(const int16_t *y, const int16_t *cb, const int16_t *cr, int code
 /* Internal, shared between phy.c and codec.c. */
 void hz_fft(hz_cf *x);
 int hz_decode_picture(const hz_mode *m, const uint8_t *slots, int nslots, int conceal, int16_t *Y, int16_t *Cb, int16_t *Cr,
-                      uint8_t *missing);
+                      uint8_t *missing, const hz_opts *o);

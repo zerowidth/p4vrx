@@ -205,37 +205,35 @@ static void idct(int32_t X[8][8], int16_t *out, int stride, int bias)
     }
 }
 
-/* Records with a luma header slot on a noisy bin are concealed with the record above, as hdzrx does: the picture
- * has no FEC, so a wrong header bit garbles a block. Records with a slot not sent (the gap rule) are concealed too.
- * Returns the records concealed. */
-int hz_decode_picture(const hz_mode *m, const uint8_t *slots, int nslots, int conceal, int16_t *Y, int16_t *Cb, int16_t *Cr,
-                      uint8_t *missing)
+typedef struct {
+    const hz_mode *m;
+    const uint8_t *slots;
+    int nslots, conceal, row0, row1;
+    int16_t *Y, *Cb, *Cr;
+    uint8_t *missing;
+} rows_job;
+
+/* Records of rows [row0, row1): decoded, or marked missing for the concealment pass. */
+static void decode_rows(void *p)
 {
-    const int L = m->luma, C = m->chroma, rec = 2 * L + 2 * C, W = 16 * m->cols, CW = 8 * m->cols, H = 8 * m->rows;
-    int nmiss = 0;
-    for (int i = 0; i < W * H; ++i) Y[i] = 128;
-    memset(Cb, 0, (size_t)CW * H * 2);
-    memset(Cr, 0, (size_t)CW * H * 2);
+    const rows_job *j = p;
+    const hz_mode *m = j->m;
+    const int L = m->luma, C = m->chroma, rec = 2 * L + 2 * C, W = 16 * m->cols, CW = 8 * m->cols;
+    for (int i = 8 * j->row0 * W; i < 8 * j->row1 * W; ++i) j->Y[i] = 128;
+    memset(j->Cb + 8 * j->row0 * CW, 0, (size_t)8 * (j->row1 - j->row0) * CW * 2);
+    memset(j->Cr + 8 * j->row0 * CW, 0, (size_t)8 * (j->row1 - j->row0) * CW * 2);
     bits_t r;
     int32_t X[8][8];
-    for (int row = 0; row < m->rows; ++row)
+    for (int row = j->row0; row < j->row1; ++row)
         for (int col = 0; col < m->cols; ++col) {
             int s0 = rec * (m->cols * row + col);
-            int16_t *yb = Y + 8 * row * W + 16 * col, *cbb = Cb + 8 * row * CW + 8 * col, *crb = Cr + 8 * row * CW + 8 * col;
-            int bad = s0 + rec > nslots;
+            const uint8_t *slots = j->slots;
+            int bad = s0 + rec > j->nslots;
             for (int i = 0; !bad && i < rec; ++i) bad = slots[s0 + i] & 0x20;
-            for (int i = 0; !bad && conceal && i < HEADER_SLOTS; ++i) bad = (slots[s0 + i] | slots[s0 + L + i]) & 0x10;
-            missing[row * m->cols + col] = bad != 0;
-            if (bad) {
-                ++nmiss;
-                if (row > 0)
-                    for (int y = 0; y < 8; ++y) {
-                        memcpy(yb + y * W, yb + (y - 8) * W, 16 * 2);
-                        memcpy(cbb + y * CW, cbb + (y - 8) * CW, 8 * 2);
-                        memcpy(crb + y * CW, crb + (y - 8) * CW, 8 * 2);
-                    }
-                continue;
-            }
+            for (int i = 0; !bad && j->conceal && i < HEADER_SLOTS; ++i) bad = (slots[s0 + i] | slots[s0 + L + i]) & 0x10;
+            j->missing[row * m->cols + col] = bad != 0;
+            if (bad) continue;
+            int16_t *yb = j->Y + 8 * row * W + 16 * col, *cbb = j->Cb + 8 * row * CW + 8 * col, *crb = j->Cr + 8 * row * CW + 8 * col;
             const uint8_t *rec_slots = slots + s0;
             for (int blk = 0; blk < 2; ++blk) {
                 block_bits(rec_slots + blk * L, L, &r);
@@ -248,6 +246,32 @@ int hz_decode_picture(const hz_mode *m, const uint8_t *slots, int nslots, int co
             block_bits(rec_slots + 2 * L + C, C, &r);
             chroma_coeffs(&r, X);
             idct(X, crb, CW, 0);
+        }
+}
+
+/* Records with a luma header slot on a noisy bin are concealed with the record above, as hdzrx does: the picture
+ * has no FEC, so a wrong header bit garbles a block. Records with a slot not sent (the gap rule) are concealed too.
+ * Concealing after decoding lets each half of the rows decode on its own core. Returns the records concealed. */
+int hz_decode_picture(const hz_mode *m, const uint8_t *slots, int nslots, int conceal, int16_t *Y, int16_t *Cb, int16_t *Cr,
+                      uint8_t *missing, const hz_opts *o)
+{
+    const int W = 16 * m->cols, CW = 8 * m->cols, half = m->rows / 2;
+    rows_job a = {m, slots, nslots, conceal, 0, half, Y, Cb, Cr, missing}, b = a;
+    b.row0 = half, b.row1 = m->rows;
+    if (o && o->both) o->both(decode_rows, &a, &b);
+    else decode_rows(&a), decode_rows(&b);
+    int nmiss = 0;
+    for (int row = 0; row < m->rows; ++row)
+        for (int col = 0; col < m->cols; ++col) {
+            if (!missing[row * m->cols + col]) continue;
+            ++nmiss;
+            if (!row) continue;
+            int16_t *yb = Y + 8 * row * W + 16 * col, *cbb = Cb + 8 * row * CW + 8 * col, *crb = Cr + 8 * row * CW + 8 * col;
+            for (int y = 0; y < 8; ++y) {
+                memcpy(yb + y * W, yb + (y - 8) * W, 16 * 2);
+                memcpy(cbb + y * CW, cbb + (y - 8) * CW, 8 * 2);
+                memcpy(crb + y * CW, crb + (y - 8) * CW, 8 * 2);
+            }
         }
     return nmiss;
 }

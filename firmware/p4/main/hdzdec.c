@@ -8,6 +8,7 @@
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "console.h"
@@ -44,6 +45,32 @@ static void *alloc_fast(size_t n)
 }
 static int64_t now_us(void) { return esp_timer_get_time(); }
 static void yield(void) { vTaskDelay(1); }
+
+/* The codec's second half on core 1 (the analog decoder's, paused while HDZero decodes), the first here. */
+static SemaphoreHandle_t s_go, s_done;
+static void (*s_fn)(void *);
+static void *s_arg;
+
+static void other_core(void *unused)
+{
+    for (;;) {
+        xSemaphoreTake(s_go, portMAX_DELAY);
+        s_fn(s_arg);
+        xSemaphoreGive(s_done);
+    }
+}
+
+static void both(void (*fn)(void *), void *a, void *b)
+{
+    if (!s_go) {
+        s_go = xSemaphoreCreateBinary(), s_done = xSemaphoreCreateBinary();
+        xTaskCreatePinnedToCore(other_core, "hdz_core1", 4096, NULL, 9, NULL, 1);
+    }
+    s_fn = fn, s_arg = b;
+    xSemaphoreGive(s_go);
+    fn(a);
+    xSemaphoreTake(s_done, portMAX_DELAY);
+}
 
 static uint8_t *s_lcd;
 static bool s_show = true;
@@ -104,7 +131,7 @@ static void run(int frames, size_t window, int conceal)
     }
     if (n > window) n = window;
     size_t used = ((const uint8_t *)raw - buf) + (n * 2 + 127) / 128 * 128;
-    hz_opts o = {.dump = dump, .want = want, .alloc = alloc, .alloc_fast = alloc_fast, .release = heap_caps_free, .now_us = now_us, .yield = yield,
+    hz_opts o = {.dump = dump, .want = want, .alloc = alloc, .alloc_fast = alloc_fast, .release = heap_caps_free, .now_us = now_us, .yield = yield, .both = both,
                  .max_frames = frames, .no_conceal = !conceal,
                  .mode = s_mode[0] ? s_mode : NULL, .ref_runs = s_ref_runs, .no_gap = s_no_gap, .force = s_force};
     if (used < cap) o.y_buf = (hz_cf *)(buf + used), o.y_cap = (cap - used) / sizeof(hz_cf);
