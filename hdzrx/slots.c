@@ -14,8 +14,9 @@ static unsigned lanes14(uint16_t w)
     return ((w >> 1) & 0x7f) | (((w >> 9) & 0x7f) << 7);
 }
 
-int hz_slot_symbols(const uint16_t *w, size_t n, hz_slot_sym *sym, int max, uint8_t *slots, size_t cap, size_t *used)
+int hz_slot_symbols(const uint16_t *w, size_t n, hz_slot_sym **symp, int *max, uint8_t *slots, size_t cap, size_t *used)
 {
+    hz_slot_sym *sym = *symp;
     int ns = 0;
     size_t at = 0, start = 0;
     unsigned t = 0;
@@ -32,7 +33,12 @@ int hz_slot_symbols(const uint16_t *w, size_t n, hz_slot_sym *sym, int max, uint
             /* the last slot word holds n_last slots (3: full; 0: there were none) */
             int n_last = v >> 1 & 3;
             if (n_last && n_last < 3 && at >= 3) at -= 3 - n_last;
-            if (ns < max) {
+            if (ns == *max) {
+                hz_slot_sym *more = realloc(sym, (size_t)*max * 2 * sizeof *sym);
+                if (!more) return *symp = sym, -1;
+                sym = more, *max *= 2;
+            }
+            {
                 hz_slot_sym *s = &sym[ns++];
                 s->t = t;
                 s->train = v >> 11 & 1;
@@ -47,6 +53,7 @@ int hz_slot_symbols(const uint16_t *w, size_t n, hz_slot_sym *sym, int max, uint
         }
     }
     *used = at;
+    *symp = sym;
     return ns;
 }
 
@@ -56,20 +63,19 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
 {
     memset(info, 0, sizeof *info);
     int64_t t0 = now(o);
-    /* one header word a symbol: count them first, since n / 2 would ask the P4 for megabytes */
-    int max = 1;
-    for (size_t i = 0; i < n; ++i) max += lanes14(w[i]) >> 12 == 3;
+    /* a data symbol is about 280 words; the table grows if training symbols (2 words) crowd it */
+    int max = (int)(n / 256) + 64;
     hz_slot_sym *sym = malloc((size_t)max * sizeof *sym);
     size_t cap = n * 3;
     uint8_t *all = o->alloc ? o->alloc(cap) : malloc(cap);
-    int *runs = malloc((size_t)max * sizeof *runs);
-    if (!sym || !all || !runs) {
-        free(sym), free(runs);
+    size_t used;
+    int ns = sym && all ? hz_slot_symbols(w, n, &sym, &max, all, cap, &used) : -1;
+    int *runs = ns >= 0 ? malloc(((size_t)ns + 1) * sizeof *runs) : NULL;
+    if (!runs) {
+        free(sym);
         if (o->release) o->release(all); else free(all);
         return -1;
     }
-    size_t used;
-    int ns = hz_slot_symbols(w, n, sym, max, all, cap, &used);
     info->us[HZ_T_STREAM] += now(o) - t0;
     info->nsym = ns;
     /* A run starts the symbol before its first coherent one; the stream marks only the coherent ones. */
@@ -113,11 +119,19 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
         memcpy(slots + total, all + sym[xi].slot0, (size_t)sym[xi].nslots);
         total += (size_t)sym[xi].nslots;
         /* 0/180 degrees: descrambled HP bits of a picture are mostly zero */
-        long zeros = 0;
-        for (size_t s = 0; s < total; ++s) zeros += !(slots[s] & 1) + !(slots[s] & 2);
+        long ones = 0;
+        size_t s = 0;
+        for (; s + 4 <= total; s += 4) {
+            uint32_t x;
+            memcpy(&x, slots + s, 4);
+            x = (x & 0x01010101) + (x >> 1 & 0x01010101);
+            ones += (x * 0x01010101) >> 24;
+        }
+        for (; s < total; ++s) ones += (slots[s] & 1) + (slots[s] >> 1 & 1);
+        long zeros = 2 * (long)total - ones;
         f.hp_zero_fraction = (float)zeros / (2.0f * (float)total);
         if (f.hp_zero_fraction < 0.5f)
-            for (size_t s = 0; s < total; ++s) slots[s] ^= 3, f.rot = 2;
+            for (s = 0; s < total; ++s) slots[s] ^= 3, f.rot = 2;
         f.slots = slots, f.nslots = (int)total;
         int64_t t1 = now(o);
         info->us[HZ_T_STREAM] += t1 - t0;
