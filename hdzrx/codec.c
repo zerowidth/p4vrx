@@ -85,11 +85,20 @@ static void block_bits(const uint8_t *slots, int n, bits_t *r)
     r->n = 4 * n, r->p = 0;
 }
 
-static void group(bits_t *r, const int *widths, int n, int *vals)
+/* n values of one group: the signs, then the magnitudes; a magnitude of no width is 0 */
+static inline void group(bits_t *r, const int *widths, int n, int *vals)
 {
-    int signs[8];
-    for (int i = 0; i < n; ++i) signs[i] = rd(r, 1);
-    for (int i = 0; i < n; ++i) vals[i] = (signs[i] ? -1 : 1) * rd(r, widths[i]);
+    int signs = rd(r, n);
+    for (int i = 0; i < n; ++i) {
+        int v = rd(r, widths[i]);
+        vals[i] = signs >> (n - 1 - i) & 1 ? -v : v;
+    }
+}
+
+static inline void put(int32_t X[8][8], int z0, int n, const int *vals, int32_t step, int shift)
+{
+    for (int i = 0; i < n; ++i)
+        if (vals[i]) X[ZIGZAG[z0 + i][0]][ZIGZAG[z0 + i][1]] = scaled(vals[i], step, shift);
 }
 
 static void luma_coeffs(bits_t *r, int32_t X[8][8])
@@ -99,27 +108,33 @@ static void luma_coeffs(bits_t *r, int32_t X[8][8])
     int w2 = rd(r, 3);
     int g3 = rd(r, 4), wa = G3_PAIRS[g3][0], wb = G3_PAIRS[g3][1];
     int w4 = rd(r, 3), w5 = rd(r, 3), w6 = rd(r, 2);
-    struct {
-        int z0, n, widths[8], present;
-    } groups[6] = {
-        {0, 4, {d, w, w, w}, d + w > 0},
-        {4, 4, {w2, w2, w2, w2}, w2 > 0},
-        {8, 4, {wa, wa, wb, wb}, wa + wb > 0},
-        {12, 4, {w4, w4, w4, w4}, w4 > 0},
-        {16, 8, {w5, w5, w5, w5, w5, w5, w5, w5}, w5 > 0},
-        {24, 8, {w6, w6, w6, w6, w6, w6, w6, w6}, w6 > 0},
-    };
-    for (int g = 1; g <= 6; ++g) {
-        if (!groups[g - 1].present) continue;
-        int start = r->p, shift = 0;
-        if (g == 3 || g == 4) shift = start >= 65 ? 2 : start >= 39 ? 1 : 0;
-        if (g == 5) shift = start >= 65 ? 2 : start >= 49 ? 1 : 0;
-        int vals[8];
-        group(r, groups[g - 1].widths, groups[g - 1].n, vals);
-        for (int i = 0; i < groups[g - 1].n; ++i) {
-            const uint8_t *zz = ZIGZAG[groups[g - 1].z0 + i];
-            X[zz[0]][zz[1]] = scaled(vals[i], LUMA_STEP[g], shift);
-        }
+    int vals[8], wd[8];
+    if (d + w) {
+        wd[0] = d, wd[1] = wd[2] = wd[3] = w;
+        group(r, wd, 4, vals), put(X, 0, 4, vals, LUMA_STEP[1], 0);
+    }
+    if (w2) {
+        wd[0] = wd[1] = wd[2] = wd[3] = w2;
+        group(r, wd, 4, vals), put(X, 4, 4, vals, LUMA_STEP[2], 0);
+    }
+    if (wa + wb) {
+        int shift = r->p >= 65 ? 2 : r->p >= 39 ? 1 : 0;
+        wd[0] = wd[1] = wa, wd[2] = wd[3] = wb;
+        group(r, wd, 4, vals), put(X, 8, 4, vals, LUMA_STEP[3], shift);
+    }
+    if (w4) {
+        int shift = r->p >= 65 ? 2 : r->p >= 39 ? 1 : 0;
+        wd[0] = wd[1] = wd[2] = wd[3] = w4;
+        group(r, wd, 4, vals), put(X, 12, 4, vals, LUMA_STEP[4], shift);
+    }
+    if (w5) {
+        int shift = r->p >= 65 ? 2 : r->p >= 49 ? 1 : 0;
+        for (int i = 0; i < 8; ++i) wd[i] = w5;
+        group(r, wd, 8, vals), put(X, 16, 8, vals, LUMA_STEP[5], shift);
+    }
+    if (w6) {
+        for (int i = 0; i < 8; ++i) wd[i] = w6;
+        group(r, wd, 8, vals), put(X, 24, 8, vals, LUMA_STEP[6], 0);
     }
 }
 
