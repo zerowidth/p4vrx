@@ -43,6 +43,14 @@ static void *alloc_fast(size_t n)
 {
     return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) > n + 65536 ? heap_caps_malloc(n, MALLOC_CAP_INTERNAL) : NULL;
 }
+/* The codec's strips (30 KB a core at 720p): fast internal RAM (DMA-capable leaves out the slow LP SRAM) when the
+ * analog decoder's ring isn't holding it. */
+static void *alloc_strip(size_t n)
+{
+    void *p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    return p ? p : alloc(n);
+}
+
 static int64_t now_us(void) { return esp_timer_get_time(); }
 static void yield(void) { vTaskDelay(1); }
 
@@ -103,9 +111,51 @@ static void to_lcd(const hz_frame *f)
     lcd_still(s_lcd);
 }
 
+/* The same picture a row of records at a time, from either core, into one of two frames: the codec's strips never
+ * reach PSRAM, only the 518 KB of the frame does, a line once. */
+static uint8_t *s_frame[2];
+static int s_wr;
+static int s_sx0[360], s_sx1[360], s_sx_w;
+
+static inline uint8_t expand(int v, int at) { v = (v * 74711 + (at << 16) + 32768) >> 16; return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
+
+static void row_out(void *ctx, const hz_mode *m, int row, const int16_t *y, const int16_t *cb, const int16_t *cr)
+{
+    uint8_t *frame = s_frame[s_wr];
+    const int W = 16 * m->cols, CW = 8 * m->cols, H = 8 * m->rows, rows = m->wide ? 354 : 480, top = (480 - rows) / 2;
+    if (s_sx_w != W) {
+        for (int p = 0; p < 360; ++p) s_sx0[p] = 2 * p * W / 720, s_sx1[p] = (2 * p + 1) * W / 720;
+        s_sx_w = W;
+    }
+    /* the output lines whose nearest coded line is in this row's 8 */
+    for (int yo = top + (8 * row * rows + H - 1) / H; yo < top + rows && (yo - top) * H / rows < 8 * row + 8; ++yo) {
+        int l = (yo - top) * H / rows - 8 * row;
+        const int16_t *yl = y + l * W, *c = (yo & 1 ? cr : cb) + l * CW;
+        uint8_t *o = frame + yo * 1080;
+        for (int p = 0; p < 360; ++p, o += 3) {
+            int a = s_sx0[p], b = s_sx1[p];
+            o[0] = expand(c[a / 2], 128), o[1] = expand(yl[a] - 128, 129), o[2] = expand(yl[b] - 128, 129);
+        }
+    }
+}
+
+static bool frames_ready(void)
+{
+    for (int k = 0; k < 2; ++k) {
+        if (s_frame[k]) continue;
+        s_frame[k] = heap_caps_aligned_alloc(128, 720 * 480 * 3 / 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        if (!s_frame[k]) return false;
+        for (int i = 0; i < 720 * 480 * 3 / 2; i += 3) s_frame[k][i] = 128, s_frame[k][i + 1] = s_frame[k][i + 2] = 0;
+    }
+    return true;
+}
+
 static void on_frame(void *ctx, const hz_frame *f)
 {
-    if (s_show && f->index == 0) to_lcd(f);
+    if (s_show && f->index == 0) {
+        if (f->y) to_lcd(f);
+        else lcd_still(s_frame[s_wr]), s_wr ^= 1;
+    }
     char sp[160];
     int o = 0;
     for (int i = 0; i < f->nspecials && o < (int)sizeof sp - 8; ++i) o += snprintf(sp + o, sizeof sp - o, "%s%d", i ? ", " : "", f->specials[i]);
@@ -131,7 +181,8 @@ static void run(int frames, size_t window, int conceal)
     }
     if (n > window) n = window;
     size_t used = ((const uint8_t *)raw - buf) + (n * 2 + 127) / 128 * 128;
-    hz_opts o = {.dump = dump, .want = want, .alloc = alloc, .alloc_fast = alloc_fast, .release = heap_caps_free, .now_us = now_us, .yield = yield, .both = both,
+    hz_opts o = {.dump = dump, .want = want, .alloc = alloc, .alloc_fast = s_words == IQ_SLOTS ? alloc_strip : alloc_fast, .release = heap_caps_free, .now_us = now_us, .yield = yield, .both = both,
+                 .row_out = frames_ready() ? row_out : NULL,
                  .max_frames = frames, .no_conceal = !conceal,
                  .mode = s_mode[0] ? s_mode : NULL, .ref_runs = s_ref_runs, .no_gap = s_no_gap, .force = s_force};
     if (used < cap) o.y_buf = (hz_cf *)(buf + used), o.y_cap = (cap - used) / sizeof(hz_cf);

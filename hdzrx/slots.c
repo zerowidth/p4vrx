@@ -100,10 +100,13 @@ int hz_receive_slots(const uint16_t *w, size_t n, const hz_opts *o, hz_info *inf
         hz_frame f = {.index = frames, .mode = m, .width = 16 * m->cols, .height = 8 * m->rows, .o0 = -1};
         size_t total = 0;
         uint8_t *slots = malloc((size_t)(nd + 1) * MAX_SLOTS);
-        int16_t *Y = malloc((size_t)f.width * f.height * 2), *Cb = malloc((size_t)f.width / 2 * f.height * 2);
-        int16_t *Cr = malloc((size_t)f.width / 2 * f.height * 2);
+        int16_t *Y = NULL, *Cb = NULL, *Cr = NULL;
+        if (!o->row_out) {
+            Y = malloc((size_t)f.width * f.height * 2), Cb = malloc((size_t)f.width / 2 * f.height * 2);
+            Cr = malloc((size_t)f.width / 2 * f.height * 2);
+        }
         uint8_t *missing = malloc((size_t)m->rows * m->cols);
-        if (!slots || !Y || !Cb || !Cr || !missing) {
+        if (!slots || (!o->row_out && (!Y || !Cb || !Cr)) || !missing) {
             free(slots), free(Y), free(Cb), free(Cr), free(missing);
             frames = -1;
             break;

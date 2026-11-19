@@ -4,6 +4,7 @@
  *         [--mode NAME] [--ref-runs] [--no-gap] [--force] [--causal 1|2] [--stream 1|2]
  *         [--words FILE: the Nano's symbol stream, as models/hdz_front.py writes it, instead of the capture]
  *         [--slots FILE: the Nano's stage B stream (fpga/rtl/hdz_sb.v) as the P4 captures it, instead of the capture]
+ *         [--strips: with --slots, the codec's rows of records as the P4 takes them, put back into planes]
  *
  * Takes the first N samples (default 1,400,000, what the P4 decodes) after the capture's unsettled ones. */
 #include <stdio.h>
@@ -43,6 +44,17 @@ static int64_t now_us(void)
 }
 
 static FILE *s_frames;
+/* --strips: the codec's rows of records put back into planes here, to check them against its own planes */
+static int16_t s_y[1920 * 1080], s_cb[960 * 1080], s_cr[960 * 1080];
+
+static void row_out(void *ctx, const hz_mode *m, int row, const int16_t *y, const int16_t *cb, const int16_t *cr)
+{
+    (void)ctx;
+    const int W = 16 * m->cols, CW = 8 * m->cols;
+    memcpy(s_y + 8 * row * W, y, (size_t)8 * W * 2);
+    memcpy(s_cb + 8 * row * CW, cb, (size_t)8 * CW * 2);
+    memcpy(s_cr + 8 * row * CW, cr, (size_t)8 * CW * 2);
+}
 
 static void on_frame(void *ctx, const hz_frame *f)
 {
@@ -51,10 +63,11 @@ static void on_frame(void *ctx, const hz_frame *f)
     snprintf(path, sizeof path, "%s/f%d.ppm", s_out, f->index);
     FILE *o = fopen(path, "wb");
     int dw = f->mode->wide ? f->width * 4 / 3 : f->width;
+    const int16_t *Y = f->y ? f->y : s_y, *Cb = f->y ? f->cb : s_cb, *Cr = f->y ? f->cr : s_cr;
     fprintf(o, "P6 %d %d 255\n", dw, f->height);
     static uint8_t row[1920 * 3];
     for (int y = 0; y < f->height; ++y) {
-        hz_row_rgb(f->y + y * f->width, f->cb + y * f->width / 2, f->cr + y * f->width / 2, f->width, row, dw);
+        hz_row_rgb(Y + y * f->width, Cb + y * f->width / 2, Cr + y * f->width / 2, f->width, row, dw);
         fwrite(row, 1, (size_t)dw * 3, o);
     }
     fclose(o);
@@ -101,6 +114,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--stream") && i + 1 < argc) o.stream = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--words") && i + 1 < argc) s_words = argv[++i];
         else if (!strcmp(argv[i], "--slots") && i + 1 < argc) s_words = argv[++i], slots = 1;
+        else if (!strcmp(argv[i], "--strips")) o.row_out = row_out;
     }
     char path[1024];
     snprintf(path, sizeof path, "%s.json", argv[1]);

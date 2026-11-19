@@ -70,6 +70,9 @@ typedef struct {
     int stream;
     /* Runs fn(a) and fn(b) at once, on two cores, and returns when both have; NULL: one after the other. */
     void (*both)(void (*fn)(void *), void *a, void *b);
+    /* If set, the codec hands out each row of records (8 lines) as it's done, from either core, instead of filling
+     * the frame's planes, which are then NULL: y W wide, cb and cr W / 2, the 8 lines of each one after another. */
+    void (*row_out)(void *ctx, const hz_mode *m, int row, const int16_t *y, const int16_t *cb, const int16_t *cr);
 } hz_opts;
 
 enum { HZ_T_LOAD, HZ_T_RESAMPLE, HZ_T_SYNC, HZ_T_WHOLE_BIN, HZ_T_RUNS, HZ_T_EQUALIZE, HZ_T_STREAM, HZ_T_CODEC, HZ_T_N };

@@ -1,6 +1,7 @@
 /* HDZero 720p60 block codec (spec sections 7.4, 8, 9, 11): slots in, YCbCr planes out. A port of hdzero-captures'
  * hdzrx/codec.py. */
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hdzrx.h"
@@ -245,67 +246,124 @@ typedef struct {
     int nslots, conceal, row0, row1;
     int16_t *Y, *Cb, *Cr;
     uint8_t *missing;
+    const hz_opts *o;
 } rows_job;
 
-/* Records of rows [row0, row1): decoded, or marked missing for the concealment pass. */
+/* A record that can't be decoded: a slot not sent (the gap rule), or with concealment a header slot on a noisy bin. */
+static int bad_record(const rows_job *j, int row, int col)
+{
+    const hz_mode *m = j->m;
+    const int L = m->luma, rec = 2 * L + 2 * m->chroma, s0 = rec * (m->cols * row + col);
+    if (s0 + rec > j->nslots) return 1;
+    for (int i = 0; i < rec; ++i)
+        if (j->slots[s0 + i] & 0x20) return 1;
+    for (int i = 0; j->conceal && i < HEADER_SLOTS; ++i)
+        if ((j->slots[s0 + i] | j->slots[s0 + L + i]) & 0x10) return 1;
+    return 0;
+}
+
+static void decode_record(const rows_job *j, int row, int col, int16_t *yb, int W, int16_t *cbb, int16_t *crb, int CW)
+{
+    const hz_mode *m = j->m;
+    const int L = m->luma, C = m->chroma;
+    const uint8_t *rs = j->slots + (2 * L + 2 * C) * (m->cols * row + col);
+    bits_t r;
+    int32_t X[8][8];
+    for (int blk = 0; blk < 2; ++blk) {
+        block_bits(rs + blk * L, L, &r);
+        luma_coeffs(&r, X);
+        idct(X, yb + 8 * blk, W, 128);
+    }
+    block_bits(rs + 2 * L, C, &r);
+    chroma_coeffs(&r, X);
+    idct4(X, cbb, CW);
+    block_bits(rs + 2 * L + C, C, &r);
+    chroma_coeffs(&r, X);
+    idct4(X, crb, CW);
+}
+
+static void fill_record(int16_t *yb, int W, int16_t *cbb, int16_t *crb, int CW)
+{
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 16; ++x) yb[y * W + x] = 128;
+        memset(cbb + y * CW, 0, 16), memset(crb + y * CW, 0, 16);
+    }
+}
+
+static void copy_record(int16_t *yb, const int16_t *ys, int W, int16_t *cbb, const int16_t *cbs, int16_t *crb, const int16_t *crs, int CW)
+{
+    for (int y = 0; y < 8; ++y) {
+        memcpy(yb + y * W, ys + y * W, 32);
+        memcpy(cbb + y * CW, cbs + y * CW, 16), memcpy(crb + y * CW, crs + y * CW, 16);
+    }
+}
+
+/* Records of rows [row0, row1) into full planes, or marked missing for the concealment pass. */
 static void decode_rows(void *p)
 {
     const rows_job *j = p;
     const hz_mode *m = j->m;
-    const int L = m->luma, C = m->chroma, rec = 2 * L + 2 * C, W = 16 * m->cols, CW = 8 * m->cols;
-    for (int i = 8 * j->row0 * W; i < 8 * j->row1 * W; ++i) j->Y[i] = 128;
-    memset(j->Cb + 8 * j->row0 * CW, 0, (size_t)8 * (j->row1 - j->row0) * CW * 2);
-    memset(j->Cr + 8 * j->row0 * CW, 0, (size_t)8 * (j->row1 - j->row0) * CW * 2);
-    bits_t r;
-    int32_t X[8][8];
+    const int W = 16 * m->cols, CW = 8 * m->cols;
     for (int row = j->row0; row < j->row1; ++row)
         for (int col = 0; col < m->cols; ++col) {
-            int s0 = rec * (m->cols * row + col);
-            const uint8_t *slots = j->slots;
-            int bad = s0 + rec > j->nslots;
-            for (int i = 0; !bad && i < rec; ++i) bad = slots[s0 + i] & 0x20;
-            for (int i = 0; !bad && j->conceal && i < HEADER_SLOTS; ++i) bad = (slots[s0 + i] | slots[s0 + L + i]) & 0x10;
-            j->missing[row * m->cols + col] = bad != 0;
-            if (bad) continue;
             int16_t *yb = j->Y + 8 * row * W + 16 * col, *cbb = j->Cb + 8 * row * CW + 8 * col, *crb = j->Cr + 8 * row * CW + 8 * col;
-            const uint8_t *rec_slots = slots + s0;
-            for (int blk = 0; blk < 2; ++blk) {
-                block_bits(rec_slots + blk * L, L, &r);
-                luma_coeffs(&r, X);
-                idct(X, yb + 8 * blk, W, 128);
-            }
-            block_bits(rec_slots + 2 * L, C, &r);
-            chroma_coeffs(&r, X);
-            idct4(X, cbb, CW);
-            block_bits(rec_slots + 2 * L + C, C, &r);
-            chroma_coeffs(&r, X);
-            idct4(X, crb, CW);
+            int bad = bad_record(j, row, col);
+            j->missing[row * m->cols + col] = (uint8_t)bad;
+            if (bad) fill_record(yb, W, cbb, crb, CW);
+            else decode_record(j, row, col, yb, W, cbb, crb, CW);
         }
+}
+
+/* Records of rows [row0, row1) a row at a time into a strip (in fast memory if o->alloc_fast finds some), each
+ * handed to o->row_out. A missing record takes the
+ * nearest decodable one above it in its column, decoded again: the same as concealing row by row. */
+static void decode_strips(void *p)
+{
+    const rows_job *j = p;
+    const hz_mode *m = j->m;
+    const int W = 16 * m->cols, CW = 8 * m->cols;
+    const size_t bytes = (size_t)(8 * W + 16 * CW) * sizeof(int16_t);
+    void *(*al)(size_t) = j->o->alloc_fast ? j->o->alloc_fast : j->o->alloc;
+    int16_t *cur = al ? al(bytes) : NULL;
+    if (!cur) cur = j->o->alloc ? j->o->alloc(bytes) : malloc(bytes);
+    if (!cur) return;
+    for (int row = j->row0; row < j->row1; ++row) {
+        for (int col = 0; col < m->cols; ++col) {
+            int16_t *yb = cur + 16 * col, *cbb = cur + 8 * W + 8 * col, *crb = cur + 8 * W + 8 * CW + 8 * col;
+            int r = row;
+            while (r >= 0 && bad_record(j, r, col)) --r;
+            j->missing[row * m->cols + col] = r != row;
+            if (r >= 0) decode_record(j, r, col, yb, W, cbb, crb, CW);
+            else fill_record(yb, W, cbb, crb, CW);
+        }
+        j->o->row_out(j->o->ctx, m, row, cur, cur + 8 * W, cur + 8 * W + 8 * CW);
+    }
+    if (j->o->release) j->o->release(cur);
+    else free(cur);
 }
 
 /* Records with a luma header slot on a noisy bin are concealed with the record above, as hdzrx does: the picture
  * has no FEC, so a wrong header bit garbles a block. Records with a slot not sent (the gap rule) are concealed too.
- * Concealing after decoding lets each half of the rows decode on its own core. Returns the records concealed. */
+ * Each half of the rows decodes on its own core, if o->both. Without planes (Y NULL) each row of records goes out to
+ * o->row_out as a strip; else into the planes, concealed afterwards in row order. Returns the records concealed. */
 int hz_decode_picture(const hz_mode *m, const uint8_t *slots, int nslots, int conceal, int16_t *Y, int16_t *Cb, int16_t *Cr,
                       uint8_t *missing, const hz_opts *o)
 {
     const int W = 16 * m->cols, CW = 8 * m->cols, half = m->rows / 2;
-    rows_job a = {m, slots, nslots, conceal, 0, half, Y, Cb, Cr, missing}, b = a;
+    const int strips = o && o->row_out && !Y;
+    rows_job a = {m, slots, nslots, conceal, 0, half, Y, Cb, Cr, missing, o}, b = a;
     b.row0 = half, b.row1 = m->rows;
-    if (o && o->both) o->both(decode_rows, &a, &b);
-    else decode_rows(&a), decode_rows(&b);
+    void (*fn)(void *) = strips ? decode_strips : decode_rows;
+    if (o && o->both) o->both(fn, &a, &b);
+    else fn(&a), fn(&b);
     int nmiss = 0;
     for (int row = 0; row < m->rows; ++row)
         for (int col = 0; col < m->cols; ++col) {
             if (!missing[row * m->cols + col]) continue;
             ++nmiss;
-            if (!row) continue;
+            if (!row || strips) continue;
             int16_t *yb = Y + 8 * row * W + 16 * col, *cbb = Cb + 8 * row * CW + 8 * col, *crb = Cr + 8 * row * CW + 8 * col;
-            for (int y = 0; y < 8; ++y) {
-                memcpy(yb + y * W, yb + (y - 8) * W, 16 * 2);
-                memcpy(cbb + y * CW, cbb + (y - 8) * CW, 8 * 2);
-                memcpy(crb + y * CW, crb + (y - 8) * CW, 8 * 2);
-            }
+            copy_record(yb, yb - 8 * W, W, cbb, cbb - 8 * CW, crb, crb - 8 * CW, CW);
         }
     return nmiss;
 }
