@@ -83,87 +83,126 @@ static inline int rd(bits_t *r, int w)
     return (int)(x >> (32 - w));
 }
 
-/* Section 7.4: HP bits (b0, b1) of each slot, then LP bits (b2, b3) of each slot, b0 and b2 first. */
+/* Section 7.4: HP bits (b0, b1) of each slot, then LP bits (b2, b3) of each slot, b0 and b2 first; four slots at a
+ * time, each byte's pair swapped and the four pairs gathered into a byte. */
 static void block_bits(const uint8_t *slots, int n, bits_t *r)
 {
     static const uint8_t REV2[4] = {0, 2, 1, 3};
     uint32_t acc = 0;
     int have = 0, k = 0;
-    for (int half = 0; half < 2; ++half)
-        for (int i = 0; i < n; ++i) {
+    for (int half = 0; half < 2; ++half) {
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            uint32_t x;
+            memcpy(&x, slots + i, 4);
+            x >>= 2 * half;
+            x = (x & 0x01010101) << 1 | (x >> 1 & 0x01010101);
+            uint32_t b = ((x << 6) | (x >> 4) | (x >> 14) | (x >> 24)) & 0xff;
+            if (have <= 24) {
+                acc = acc << 8 | b;
+                if ((have += 8) == 32) r->w[k++] = acc, acc = 0, have = 0;
+            } else {
+                int room = 32 - have;
+                r->w[k++] = acc << room | b >> (8 - room);
+                acc = b & ((1u << (8 - room)) - 1), have = 8 - room;
+            }
+        }
+        for (; i < n; ++i) {
             acc = acc << 2 | REV2[(slots[i] >> (2 * half)) & 3];
             if ((have += 2) == 32) r->w[k++] = acc, acc = 0, have = 0;
         }
+    }
     r->w[k] = have ? acc << (32 - have) : 0;
     r->w[k + 1] = r->w[k + 2] = 0;
     r->n = 4 * n, r->p = 0;
 }
 
-/* n values of one group: the signs, then the magnitudes; a magnitude of no width is 0 */
-static inline void group(bits_t *r, const int *widths, int n, int *vals)
+/* n magnitudes of width w, read together when they fit a word */
+static inline void same(bits_t *r, int n, int w, int *vals)
+{
+    if (!w) {
+        for (int i = 0; i < n; ++i) vals[i] = 0;
+        return;
+    }
+    if (n * w <= 32) {
+        uint32_t v = (uint32_t)rd(r, n * w), mask = (1u << w) - 1;
+        for (int i = n - 1; i >= 0; --i, v >>= w) vals[i] = (int)(v & mask);
+        return;
+    }
+    same(r, n / 2, w, vals), same(r, n - n / 2, w, vals + n / 2);
+}
+
+static inline void sign(int n, int signs, int *vals)
+{
+    for (int i = 0; i < n; ++i)
+        if (signs >> (n - 1 - i) & 1) vals[i] = -vals[i];
+}
+
+/* n values of one group with one width: the signs, then the magnitudes; a magnitude of no width is 0 */
+static inline void group_same(bits_t *r, int w, int n, int *vals)
 {
     int signs = rd(r, n);
+    same(r, n, w, vals);
+    sign(n, signs, vals);
+}
+
+/* With half, only the 4x4 corner the half-size IDCT reads. */
+static inline void put(int32_t X[8][8], int z0, int n, const int *vals, int32_t step, int shift, int half)
+{
     for (int i = 0; i < n; ++i) {
-        int v = rd(r, widths[i]);
-        vals[i] = signs >> (n - 1 - i) & 1 ? -v : v;
+        const uint8_t *zz = ZIGZAG[z0 + i];
+        if (vals[i] && !(half && (zz[0] | zz[1]) & 4)) X[zz[0]][zz[1]] = scaled(vals[i], step, shift);
     }
 }
 
-static inline void put(int32_t X[8][8], int z0, int n, const int *vals, int32_t step, int shift)
+static inline void clear(int32_t X[8][8], int half)
 {
-    for (int i = 0; i < n; ++i)
-        if (vals[i]) X[ZIGZAG[z0 + i][0]][ZIGZAG[z0 + i][1]] = scaled(vals[i], step, shift);
+    if (half) memset(X[0], 0, 16), memset(X[1], 0, 16), memset(X[2], 0, 16), memset(X[3], 0, 16);
+    else memset(X, 0, 64 * sizeof(int32_t));
 }
 
-static void luma_coeffs(bits_t *r, int32_t X[8][8])
+static void luma_coeffs(bits_t *r, int32_t X[8][8], int half)
 {
-    memset(X, 0, 64 * sizeof(int32_t));
+    clear(X, half);
     int h = rd(r, 6), d = HEAD[h][0], w = HEAD[h][1];
     int w2 = rd(r, 3);
     int g3 = rd(r, 4), wa = G3_PAIRS[g3][0], wb = G3_PAIRS[g3][1];
     int w4 = rd(r, 3), w5 = rd(r, 3), w6 = rd(r, 2);
-    int vals[8], wd[8];
+    int vals[8];
     if (d + w) {
-        wd[0] = d, wd[1] = wd[2] = wd[3] = w;
-        group(r, wd, 4, vals), put(X, 0, 4, vals, LUMA_STEP[1], 0);
+        int signs = rd(r, 4);
+        vals[0] = rd(r, d), same(r, 3, w, vals + 1), sign(4, signs, vals);
+        put(X, 0, 4, vals, LUMA_STEP[1], 0, half);
     }
-    if (w2) {
-        wd[0] = wd[1] = wd[2] = wd[3] = w2;
-        group(r, wd, 4, vals), put(X, 4, 4, vals, LUMA_STEP[2], 0);
-    }
+    if (w2) group_same(r, w2, 4, vals), put(X, 4, 4, vals, LUMA_STEP[2], 0, half);
     if (wa + wb) {
         int shift = r->p >= 65 ? 2 : r->p >= 39 ? 1 : 0;
-        wd[0] = wd[1] = wa, wd[2] = wd[3] = wb;
-        group(r, wd, 4, vals), put(X, 8, 4, vals, LUMA_STEP[3], shift);
+        int signs = rd(r, 4);
+        same(r, 2, wa, vals), same(r, 2, wb, vals + 2), sign(4, signs, vals);
+        put(X, 8, 4, vals, LUMA_STEP[3], shift, half);
     }
     if (w4) {
         int shift = r->p >= 65 ? 2 : r->p >= 39 ? 1 : 0;
-        wd[0] = wd[1] = wd[2] = wd[3] = w4;
-        group(r, wd, 4, vals), put(X, 12, 4, vals, LUMA_STEP[4], shift);
+        group_same(r, w4, 4, vals), put(X, 12, 4, vals, LUMA_STEP[4], shift, half);
     }
     if (w5) {
         int shift = r->p >= 65 ? 2 : r->p >= 49 ? 1 : 0;
-        for (int i = 0; i < 8; ++i) wd[i] = w5;
-        group(r, wd, 8, vals), put(X, 16, 8, vals, LUMA_STEP[5], shift);
+        group_same(r, w5, 8, vals), put(X, 16, 8, vals, LUMA_STEP[5], shift, half);
     }
-    if (w6) {
-        for (int i = 0; i < 8; ++i) wd[i] = w6;
-        group(r, wd, 8, vals), put(X, 24, 8, vals, LUMA_STEP[6], 0);
-    }
+    if (w6) group_same(r, w6, 8, vals), put(X, 24, 8, vals, LUMA_STEP[6], 0, half);
 }
 
-static void chroma_coeffs(bits_t *r, int32_t X[8][8])
+static void chroma_coeffs(bits_t *r, int32_t X[8][8], int half)
 {
-    memset(X, 0, 64 * sizeof(int32_t));
+    clear(X, half);
     int h = rd(r, 5), d = HEAD[h][0], w = HEAD[h][1];
     int w2 = rd(r, 3);
     rd(r, 2); /* bits 8-9: not needed to decode (section 9.4) */
     int vals[8], n = 4;
-    int wd[4] = {d, w, w, w};
-    group(r, wd, 4, vals);
+    int signs = rd(r, 4);
+    vals[0] = rd(r, d), same(r, 3, w, vals + 1), sign(4, signs, vals);
     if (w2 > 0 && r->p < r->n) {
-        int w4[4] = {w2, w2, w2, w2};
-        group(r, w4, 4, vals + 4);
+        group_same(r, w2, 4, vals + 4);
         n = 8;
     }
     for (int z = 0; z < n; ++z) X[ZIGZAG[z][0]][ZIGZAG[z][1]] = scaled(vals[z], CHROMA_STEP[z], 0);
@@ -307,13 +346,13 @@ static void decode_record(const rows_job *j, int row, int col, int16_t *yb, int 
     int32_t X[8][8];
     for (int blk = 0; blk < 2; ++blk) {
         block_bits(rs + blk * L, L, &r);
-        luma_coeffs(&r, X);
+        luma_coeffs(&r, X, h);
         if (h) idct_half(X, yb + 4 * blk, W, 128);
         else idct(X, yb + 8 * blk, W, 128);
     }
     for (int k = 0; k < 2; ++k) {
         block_bits(rs + 2 * L + k * C, C, &r);
-        chroma_coeffs(&r, X);
+        chroma_coeffs(&r, X, h);
         if (h) idct_half(X, k ? crb : cbb, CW, 0);
         else idct4(X, k ? crb : cbb, CW);
     }
@@ -402,8 +441,9 @@ void hz_bench_row(const hz_mode *m, const uint8_t *row_slots, int s, int reps, i
                 if (s0 == -2) memset(X, 0, sizeof X), memset(X, 0, sizeof X), memset(X, 0, sizeof X), memset(X, 0, sizeof X), strip[1] += (int16_t)X[1][1];
                 continue;
             }
-            for (int b = 0; b < 2; ++b) block_bits(rs + b * L, L, &r), luma_coeffs(&r, X);
-            for (int b = 0; b < 2; ++b) block_bits(rs + 2 * L + b * C, C, &r), chroma_coeffs(&r, X);
+            const int h = 0;
+            for (int b = 0; b < 2; ++b) block_bits(rs + b * L, L, &r), luma_coeffs(&r, X, h);
+            for (int b = 0; b < 2; ++b) block_bits(rs + 2 * L + b * C, C, &r), chroma_coeffs(&r, X, h);
             strip[0] += (int16_t)X[0][0];
         }
 }
