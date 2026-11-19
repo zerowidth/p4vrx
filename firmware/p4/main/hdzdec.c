@@ -366,8 +366,15 @@ static void play_loop(void)
     s_ncached = 0;
 }
 
+static int s_live, s_live_frames, s_live_dropped;
+
 static void on_frame(void *ctx, const hz_frame *f)
 {
+    if (s_live) {
+        if (f->slots && jpeg_frame(f->mode, f->slots, f->nslots)) ++s_live_frames;
+        else ++s_live_dropped;
+        return;
+    }
     if (s_loop && f->slots && s_ncached < LOOP_FRAMES) {
         uint8_t *c = heap_caps_malloc((size_t)f->nslots, MALLOC_CAP_SPIRAM);
         if (c) {
@@ -395,6 +402,39 @@ static void on_frame(void *ctx, const hz_frame *f)
 
 static char s_mode[16];
 static int s_ref_runs, s_no_gap, s_force, s_words;
+
+static void run(int frames, size_t window, int conceal);
+
+/* hdz live [seconds]: the Nano's slots stream (hdz_top) grabbed again and again, each frame found re-coded and shown
+ * through the JPEG pipeline; a line a second of what got through. */
+#define LIVE_WORDS 600000
+static void live(int seconds)
+{
+    if (!jpeg_ready()) {
+        say("err hdz live: no JPEG pipeline\n");
+        return;
+    }
+    s_live = 1, s_live_frames = s_live_dropped = 0, s_jpeg = s_jpeg ? s_jpeg : 2, s_words = IQ_SLOTS, s_show = true;
+    iq_grab_quiet(true);
+    int64_t t0 = esp_timer_get_time(), last = t0, end = t0 + (int64_t)seconds * 1000000;
+    int grabs = 0, frames0 = 0, shown0 = s_jshown;
+    while (esp_timer_get_time() < end) {
+        if (!iq_grab(LIVE_WORDS, false, true, IQ_SLOTS)) break;
+        ++grabs;
+        run(99, LIVE_WORDS, 1);
+        int64_t now = esp_timer_get_time();
+        if (now - last >= 1000000) {
+            say("live: %d grabs, %d frames re-coded, %d shown, %d dropped, %.1f fps\n", grabs, s_live_frames, s_jshown - shown0,
+                s_live_dropped, (s_live_frames - frames0) * 1e6 / (now - last));
+            last = now, frames0 = s_live_frames;
+        }
+    }
+    iq_grab_quiet(false);
+    s_live = 0;
+    iq_resume_decoder();
+    say("ok hdz live grabs=%d frames=%d shown=%d dropped=%d s=%lld\n", grabs, s_live_frames, s_jshown - shown0, s_live_dropped,
+        (esp_timer_get_time() - t0) / 1000000);
+}
 
 static void run(int frames, size_t window, int conceal)
 {
@@ -439,6 +479,7 @@ static void run(int frames, size_t window, int conceal)
         "\"frames\": %d, \"runs\": [%s], \"ms\": {%s, \"total\": %.1f}, \"psram_free\": %u, \"internal_block\": %u}\n",
         (unsigned)n, info.start, info.cfo_hz, (double)info.cp_ratio, info.whole_bins, info.nsym, got, runs, ms, total / 1e3,
         (unsigned)free_before, (unsigned)internal);
+    if (s_live) return;
     host_write(line, len < (int)sizeof line ? len : (int)sizeof line - 1);
     say("ok hdz run frames=%d cp=%.2f cfo=%.0f ms=%lld\n", got, (double)info.cp_ratio, info.cfo_hz, total / 1000);
 }
@@ -488,6 +529,10 @@ bool hdzdec_command(int argc, char **argv)
     }
     if (!strcmp(sub, "upload") && argc > 2) {
         upload(strtoul(argv[2], NULL, 10));
+        return true;
+    }
+    if (!strcmp(sub, "live")) {
+        live(argc > 2 ? atoi(argv[2]) : 10);
         return true;
     }
     if (strcmp(sub, "run") && strcmp(sub, "decode")) return false;

@@ -830,6 +830,13 @@ static size_t undouble(uint16_t *w, size_t n, bool spectra, size_t *doubled)
     return k;
 }
 
+static bool s_quiet;
+
+void iq_grab_quiet(bool quiet)
+{
+    s_quiet = quiet;
+}
+
 bool iq_grab(int n, bool wide, bool hold, int data)
 {
     if (n <= 0 || n > MAX_SAMPLES) n = CAPTURE_SAMPLES;
@@ -878,7 +885,7 @@ bool iq_grab(int n, bool wide, bool hold, int data)
     unsigned mhz;
     const char *ch = iq_channel(&mhz);
     if (err != ESP_OK) say("err grab: %s\n", esp_err_to_name(err));
-    else say("ok grab samples=%d rate=%d ch=%s mhz=%u gain=%d hdzero=%d score=%.2f filter=%s%s%s crc=%08lx doubled=%u%s%s paused_ms=%lld\n", n,
+    else if (!s_quiet) say("ok grab samples=%d rate=%d ch=%s mhz=%u gain=%d hdzero=%d score=%.2f filter=%s%s%s crc=%08lx doubled=%u%s%s paused_ms=%lld\n", n,
              slots ? 13333333 : 40000000, ch, mhz, decode_gain(), hdz, (double)score, wide ? "wide" : "narrow", wide ? " c5=" : "", wide ? reply : "",
              (unsigned long)crc, (unsigned)doubled, s_held ? " held=1" : "", spectra ? " data=spectra" : slots ? " data=slots" : "", (esp_timer_get_time() - t0) / 1000);
     return err == ESP_OK;

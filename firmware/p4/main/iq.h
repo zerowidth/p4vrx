@@ -18,6 +18,8 @@ enum { IQ_RAW, IQ_SPECTRA, IQ_SLOTS };
  * 802.11p setting off for the grab, about twice the receive filter's width. hold keeps the decoder paused
  * afterwards, until `iq resume`. */
 bool iq_grab(int n, bool wide, bool hold, int data);
+/* Leaves out iq_grab's ok line, for grabs in a loop. */
+void iq_grab_quiet(bool quiet);
 /* The capture buffer, for samples uploaded from the host, and its size; iq_set_samples marks n of them as the last
  * capture. */
 uint16_t *iq_buffer(size_t *bytes);
