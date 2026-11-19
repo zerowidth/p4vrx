@@ -79,7 +79,7 @@ static void on_frame(void *ctx, const hz_frame *f)
         q[0] = 1;
         for (int k = 1; k < 64; ++k) q[k] = (uint8_t)s_jpeg;
         static uint8_t jpg[4 << 20];
-        size_t n = hz_jpeg_frame(f->mode, f->slots, f->nslots, 1, q, q, jpg, sizeof jpg);
+        size_t n = hz_jpeg_frame(f->mode, f->slots, f->nslots, 1, q, q, jpg, sizeof jpg, NULL);
         snprintf(path, sizeof path, "%s/f%d.jpg", s_out, f->index);
         FILE *j = fopen(path, "wb");
         fwrite(jpg, 1, n < sizeof jpg ? n : sizeof jpg, j);

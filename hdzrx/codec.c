@@ -70,6 +70,8 @@ static inline int32_t scaled(int v, int32_t step, int shift) { return (v * step 
 typedef struct {
     uint32_t w[(4 * MAX_BLOCK + 31) / 32 + 2];
     int n, p;
+    int16_t *jz;        /* if set, the terms go here for the JPEG writer, by jf, instead of into a block */
+    const int32_t *jf;
 } bits_t;
 
 static inline int rd(bits_t *r, int w)
@@ -114,7 +116,7 @@ static void block_bits(const uint8_t *slots, int n, bits_t *r)
     }
     r->w[k] = have ? acc << (32 - have) : 0;
     r->w[k + 1] = r->w[k + 2] = 0;
-    r->n = 4 * n, r->p = 0;
+    r->n = 4 * n, r->p = 0, r->jz = NULL;
 }
 
 /* n magnitudes of width w, read together when they fit a word */
@@ -146,24 +148,42 @@ static inline void group_same(bits_t *r, int w, int n, int *vals)
     sign(n, signs, vals);
 }
 
-/* With half, only the 4x4 corner the half-size IDCT reads. */
-static inline void put(int32_t X[8][8], int z0, int n, const int *vals, int32_t step, int shift, int half)
+/* Terms for the JPEG writer: zigzag order as sent, each value times its factor (Q16), which folds in the step, the
+ * range expansion and the quantiser. */
+static inline int16_t jterm(int v, int32_t f, int shift, int lim)
 {
+    int32_t t = v * f * (1 << shift);
+    t = t >= 0 ? (t + 32768) >> 16 : -((-t + 32768) >> 16);
+    return (int16_t)(t > lim ? lim : t < -lim ? -lim : t);
+}
+
+/* With half, only the 4x4 corner the half-size IDCT reads. */
+static inline void put(const bits_t *r, int32_t X[8][8], int z0, int n, const int *vals, int32_t step, int shift, int half)
+{
+    if (r->jz) {
+        for (int i = 0; i < n; ++i)
+            if (vals[i]) r->jz[z0 + i] = jterm(vals[i], r->jf[z0 + i], shift, 1023);
+        return;
+    }
     for (int i = 0; i < n; ++i) {
         const uint8_t *zz = ZIGZAG[z0 + i];
         if (vals[i] && !(half && (zz[0] | zz[1]) & 4)) X[zz[0]][zz[1]] = scaled(vals[i], step, shift);
     }
 }
 
-static inline void clear(int32_t X[8][8], int half)
+static inline void clear(const bits_t *r, int32_t X[8][8], int half)
 {
+    if (r->jz) {
+        memset(r->jz, 0, 64 * sizeof *r->jz);
+        return;
+    }
     if (half) memset(X[0], 0, 16), memset(X[1], 0, 16), memset(X[2], 0, 16), memset(X[3], 0, 16);
     else memset(X, 0, 64 * sizeof(int32_t));
 }
 
 static void luma_coeffs(bits_t *r, int32_t X[8][8], int half)
 {
-    clear(X, half);
+    clear(r, X, half);
     int h = rd(r, 6), d = HEAD[h][0], w = HEAD[h][1];
     int w2 = rd(r, 3);
     int g3 = rd(r, 4), wa = G3_PAIRS[g3][0], wb = G3_PAIRS[g3][1];
@@ -172,29 +192,29 @@ static void luma_coeffs(bits_t *r, int32_t X[8][8], int half)
     if (d + w) {
         int signs = rd(r, 4);
         vals[0] = rd(r, d), same(r, 3, w, vals + 1), sign(4, signs, vals);
-        put(X, 0, 4, vals, LUMA_STEP[1], 0, half);
+        put(r, X, 0, 4, vals, LUMA_STEP[1], 0, half);
     }
-    if (w2) group_same(r, w2, 4, vals), put(X, 4, 4, vals, LUMA_STEP[2], 0, half);
+    if (w2) group_same(r, w2, 4, vals), put(r, X, 4, 4, vals, LUMA_STEP[2], 0, half);
     if (wa + wb) {
         int shift = r->p >= 65 ? 2 : r->p >= 39 ? 1 : 0;
         int signs = rd(r, 4);
         same(r, 2, wa, vals), same(r, 2, wb, vals + 2), sign(4, signs, vals);
-        put(X, 8, 4, vals, LUMA_STEP[3], shift, half);
+        put(r, X, 8, 4, vals, LUMA_STEP[3], shift, half);
     }
     if (w4) {
         int shift = r->p >= 65 ? 2 : r->p >= 39 ? 1 : 0;
-        group_same(r, w4, 4, vals), put(X, 12, 4, vals, LUMA_STEP[4], shift, half);
+        group_same(r, w4, 4, vals), put(r, X, 12, 4, vals, LUMA_STEP[4], shift, half);
     }
     if (w5) {
         int shift = r->p >= 65 ? 2 : r->p >= 49 ? 1 : 0;
-        group_same(r, w5, 8, vals), put(X, 16, 8, vals, LUMA_STEP[5], shift, half);
+        group_same(r, w5, 8, vals), put(r, X, 16, 8, vals, LUMA_STEP[5], shift, half);
     }
-    if (w6) group_same(r, w6, 8, vals), put(X, 24, 8, vals, LUMA_STEP[6], 0, half);
+    if (w6) group_same(r, w6, 8, vals), put(r, X, 24, 8, vals, LUMA_STEP[6], 0, half);
 }
 
 static void chroma_coeffs(bits_t *r, int32_t X[8][8], int half)
 {
-    clear(X, half);
+    clear(r, X, half);
     int h = rd(r, 5), d = HEAD[h][0], w = HEAD[h][1];
     int w2 = rd(r, 3);
     rd(r, 2); /* bits 8-9: not needed to decode (section 9.4) */
@@ -205,7 +225,10 @@ static void chroma_coeffs(bits_t *r, int32_t X[8][8], int half)
         group_same(r, w2, 4, vals + 4);
         n = 8;
     }
-    for (int z = 0; z < n; ++z) X[ZIGZAG[z][0]][ZIGZAG[z][1]] = scaled(vals[z], CHROMA_STEP[z], 0);
+    if (r->jz)
+        for (int z = 0; z < n; ++z) r->jz[z] = vals[z] ? jterm(vals[z], r->jf[z], 0, 1023) : 0;
+    else
+        for (int z = 0; z < n; ++z) X[ZIGZAG[z][0]][ZIGZAG[z][1]] = scaled(vals[z], CHROMA_STEP[z], 0);
 }
 
 /* The orthonormal 8x8 IDCT (scipy idctn norm="ortho", JPEG's) in integers, libjpeg's jidctint: Q2 coefficients
@@ -567,28 +590,6 @@ static inline int category(int v)
     return c;
 }
 
-static void jw_block(jw_t *w, const int16_t *zz, int *pred, const huff_t *dc, const huff_t *ac)
-{
-    int d = zz[0] - *pred, c = category(d);
-    *pred = zz[0];
-    jw_bits(w, dc->code[c], dc->len[c]);
-    if (c) jw_bits(w, d < 0 ? d - 1 : d, c);
-    int run = 0;
-    for (int k = 1; k < 64; ++k) {
-        if (!zz[k]) {
-            ++run;
-            continue;
-        }
-        while (run > 15) jw_bits(w, ac->code[0xf0], ac->len[0xf0]), run -= 16;
-        c = category(zz[k]);
-        int sym = run << 4 | c;
-        jw_bits(w, ac->code[sym], ac->len[sym]);
-        jw_bits(w, zz[k] < 0 ? zz[k] - 1 : zz[k], c);
-        run = 0;
-    }
-    if (run) jw_bits(w, ac->code[0], ac->len[0]);
-}
-
 static void jw_marker(jw_t *w, int m, int len)
 {
     jw_byte(w, 0xff), jw_byte(w, (uint8_t)m);
@@ -605,35 +606,96 @@ static void jw_dht(jw_t *w, int cls_id, const uint8_t *bits, const uint8_t *vals
     for (int i = 0; i < n; ++i) jw_byte(w, vals[i]);
 }
 
-/* A natural-order Q2 block to quantised zigzag terms, x 1.14 and luma DC up one level (8 in DC units). */
-static void to_jpeg(const int32_t X[8][8], int16_t *zz, int luma, const uint8_t *q)
+typedef struct {
+    const hz_mode *m;
+    const uint8_t *slots;
+    int nslots, conceal, row0, row1;
+    const int32_t *fy, *fc;
+    jw_t w;
+} jpeg_job;
+
+static void jw_block_n(jw_t *w, const int16_t *zz, int last, int *pred, const huff_t *dc, const huff_t *ac)
 {
-    static const uint8_t ZZ[64][2] = {
-        {0, 0}, {0, 1}, {1, 0}, {2, 0}, {1, 1}, {0, 2}, {0, 3}, {1, 2}, {2, 1}, {3, 0}, {4, 0}, {3, 1}, {2, 2}, {1, 3}, {0, 4}, {0, 5},
-        {1, 4}, {2, 3}, {3, 2}, {4, 1}, {5, 0}, {6, 0}, {5, 1}, {4, 2}, {3, 3}, {2, 4}, {1, 5}, {0, 6}, {0, 7}, {1, 6}, {2, 5}, {3, 4},
-        {4, 3}, {5, 2}, {6, 1}, {7, 0}, {7, 1}, {6, 2}, {5, 3}, {4, 4}, {3, 5}, {2, 6}, {1, 7}, {2, 7}, {3, 6}, {4, 5}, {5, 4}, {6, 3},
-        {7, 2}, {7, 3}, {6, 4}, {5, 5}, {4, 6}, {3, 7}, {4, 7}, {5, 6}, {6, 5}, {7, 4}, {7, 5}, {6, 6}, {5, 7}, {6, 7}, {7, 6}, {7, 7}};
-    for (int k = 0; k < 64; ++k) {
-        /* Q2 to units: / 4; x 1.14 as 1167 / 1024 */
-        int32_t v = X[ZZ[k][0]][ZZ[k][1]] * 1167;
-        if (!k && luma) v += 8 * 4 * 1024;
-        int32_t d = 4 * 1024 * q[k];
-        int32_t t = v >= 0 ? (v + d / 2) / d : -((-v + d / 2) / d);
-        zz[k] = (int16_t)(t > 1023 ? 1023 : t < -1023 ? -1023 : t);
+    int d = zz[0] - *pred, c = category(d);
+    *pred = zz[0];
+    jw_bits(w, dc->code[c], dc->len[c]);
+    if (c) jw_bits(w, d < 0 ? d - 1 : d, c);
+    int run = 0, k = 1;
+    for (; k < last; ++k) {
+        if (!zz[k]) {
+            ++run;
+            continue;
+        }
+        while (run > 15) jw_bits(w, ac->code[0xf0], ac->len[0xf0]), run -= 16;
+        c = category(zz[k]);
+        int sym = run << 4 | c;
+        jw_bits(w, ac->code[sym], ac->len[sym]);
+        jw_bits(w, zz[k] < 0 ? zz[k] - 1 : zz[k], c);
+        run = 0;
+    }
+    jw_bits(w, ac->code[0], ac->len[0]);
+}
+
+static huff_t s_dcl, s_dcc, s_acl, s_acc;
+
+/* Rows [row0, row1) of MCUs, a restart marker after each row but the frame's last. */
+static void jpeg_rows(void *p)
+{
+    jpeg_job *j = p;
+    const hz_mode *m = j->m;
+    rows_job rj = {.m = m, .slots = j->slots, .nslots = j->nslots, .conceal = j->conceal, .s = 8};
+    const int L = m->luma, C = m->chroma, rec = 2 * L + 2 * C;
+    bits_t r;
+    int32_t X[8][8];
+    int16_t zz[64];
+    for (int row = j->row0; row < j->row1; ++row) {
+        int py = 0, pb = 0, pr = 0;
+        for (int col = 0; col < m->cols; ++col) {
+            int src = row;
+            while (src >= 0 && bad_record(&rj, src, col)) --src;
+            if (src < 0) {
+                /* nothing above: mid grey, no colour (luma DC one level up, the quantiser of DC being 1) */
+                memset(zz, 0, sizeof zz);
+                zz[0] = 8;
+                for (int b = 0; b < 2; ++b) jw_block_n(&j->w, zz, 1, &py, &s_dcl, &s_acl);
+                zz[0] = 0;
+                jw_block_n(&j->w, zz, 1, &pb, &s_dcc, &s_acc), jw_block_n(&j->w, zz, 1, &pr, &s_dcc, &s_acc);
+                continue;
+            }
+            const uint8_t *rs = j->slots + rec * (m->cols * src + col);
+            for (int b = 0; b < 2; ++b) {
+                block_bits(rs + b * L, L, &r), r.jz = zz, r.jf = j->fy, luma_coeffs(&r, X, 0);
+                zz[0] = (int16_t)(zz[0] + 8 > 1023 ? 1023 : zz[0] + 8);
+                jw_block_n(&j->w, zz, 32, &py, &s_dcl, &s_acl);
+            }
+            block_bits(rs + 2 * L, C, &r), r.jz = zz, r.jf = j->fc, chroma_coeffs(&r, X, 0);
+            jw_block_n(&j->w, zz, 8, &pb, &s_dcc, &s_acc);
+            block_bits(rs + 2 * L + C, C, &r), r.jz = zz, r.jf = j->fc, chroma_coeffs(&r, X, 0);
+            jw_block_n(&j->w, zz, 8, &pr, &s_dcc, &s_acc);
+        }
+        if (j->w.have) jw_bits(&j->w, 0x7f, 8 - j->w.have);
+        if (row + 1 < m->rows) jw_byte(&j->w, 0xff), jw_byte(&j->w, (uint8_t)(0xd0 + (row & 7)));
     }
 }
 
 size_t hz_jpeg_frame(const hz_mode *m, const uint8_t *slots, int nslots, int conceal, const uint8_t qy[64], const uint8_t qc[64],
-                     uint8_t *out, size_t cap)
+                     uint8_t *out, size_t cap, const hz_opts *o)
 {
-    jw_t w = {out, 0, cap, 0, 0};
-    static huff_t dcl, dcc, acl, acc;
     static int built;
     if (!built) {
-        huff_build(&dcl, DC_L_BITS, DC_VALS), huff_build(&dcc, DC_C_BITS, DC_VALS);
-        huff_build(&acl, AC_L_BITS, AC_L_VALS), huff_build(&acc, AC_C_BITS, AC_C_VALS);
+        huff_build(&s_dcl, DC_L_BITS, DC_VALS), huff_build(&s_dcc, DC_C_BITS, DC_VALS);
+        huff_build(&s_acl, AC_L_BITS, AC_L_VALS), huff_build(&s_acc, AC_C_BITS, AC_C_VALS);
         built = 1;
     }
+    /* each sent term's factor: its step x 1.14 / its quantiser, Q16 */
+    static const float LS[32] = {4.1f, 4.1f, 4.1f, 4.1f, 8.2f, 8.2f, 8.2f, 8.2f, 4.1f, 4.1f, 4.1f, 4.1f, 4.1f, 4.1f, 4.1f, 4.1f,
+                                 2.8873f, 2.8873f, 2.8873f, 2.8873f, 2.8873f, 2.8873f, 2.8873f, 2.8873f,
+                                 2.8873f, 2.8873f, 2.8873f, 2.8873f, 2.8873f, 2.8873f, 2.8873f, 2.8873f};
+    static const float CS[8] = {12.2f, 8.4f, 8.4f, 8.4f, 4.1f, 4.1f, 4.1f, 4.1f};
+    int32_t fy[32], fc[8];
+    for (int z = 0; z < 32; ++z) fy[z] = (int32_t)(LS[z] * 1.14f * 65536.0f / qy[z] + 0.5f);
+    for (int z = 0; z < 8; ++z) fc[z] = (int32_t)(CS[z] * 1.14f * 65536.0f / qc[z] + 0.5f);
+    jw_t w = {out, 0, cap, 0, 0};
     const int W = 16 * m->cols, H = 8 * m->rows;
     jw_marker(&w, 0xd8, 0);
     jw_marker(&w, 0xdb, 2 + 2 * 65);
@@ -649,39 +711,23 @@ size_t hz_jpeg_frame(const hz_mode *m, const uint8_t *slots, int nslots, int con
     jw_byte(&w, 3), jw_byte(&w, 0x11), jw_byte(&w, 1);
     jw_dht(&w, 0x00, DC_L_BITS, DC_VALS), jw_dht(&w, 0x10, AC_L_BITS, AC_L_VALS);
     jw_dht(&w, 0x01, DC_C_BITS, DC_VALS), jw_dht(&w, 0x11, AC_C_BITS, AC_C_VALS);
+    /* a restart every row of MCUs, so each half of the frame codes on its own */
+    jw_marker(&w, 0xdd, 4);
+    jw_byte(&w, (uint8_t)(m->cols >> 8)), jw_byte(&w, (uint8_t)m->cols);
     jw_marker(&w, 0xda, 12);
     jw_byte(&w, 3);
     jw_byte(&w, 1), jw_byte(&w, 0x00), jw_byte(&w, 2), jw_byte(&w, 0x11), jw_byte(&w, 3), jw_byte(&w, 0x11);
     jw_byte(&w, 0), jw_byte(&w, 63), jw_byte(&w, 0);
-    rows_job j = {.m = m, .slots = slots, .nslots = nslots, .conceal = conceal, .s = 8};
-    const int L = m->luma, C = m->chroma, rec = 2 * L + 2 * C;
-    int py = 0, pb = 0, pr = 0;
-    bits_t r;
-    int32_t X[8][8];
-    int16_t zz[64];
-    for (int row = 0; row < m->rows; ++row)
-        for (int col = 0; col < m->cols; ++col) {
-            int src = row;
-            while (src >= 0 && bad_record(&j, src, col)) --src;
-            if (src < 0) {
-                /* nothing above: mid grey, no colour */
-                memset(X, 0, sizeof X);
-                for (int b = 0; b < 2; ++b) to_jpeg(X, zz, 1, qy), jw_block(&w, zz, &py, &dcl, &acl);
-                to_jpeg(X, zz, 0, qc), jw_block(&w, zz, &pb, &dcc, &acc);
-                to_jpeg(X, zz, 0, qc), jw_block(&w, zz, &pr, &dcc, &acc);
-                continue;
-            }
-            const uint8_t *rs = slots + rec * (m->cols * src + col);
-            for (int b = 0; b < 2; ++b) {
-                block_bits(rs + b * L, L, &r), luma_coeffs(&r, X, 0);
-                to_jpeg(X, zz, 1, qy), jw_block(&w, zz, &py, &dcl, &acl);
-            }
-            block_bits(rs + 2 * L, C, &r), chroma_coeffs(&r, X, 0);
-            to_jpeg(X, zz, 0, qc), jw_block(&w, zz, &pb, &dcc, &acc);
-            block_bits(rs + 2 * L + C, C, &r), chroma_coeffs(&r, X, 0);
-            to_jpeg(X, zz, 0, qc), jw_block(&w, zz, &pr, &dcc, &acc);
-        }
-    if (w.have) jw_bits(&w, 0x7f, 8 - w.have);
-    jw_marker(&w, 0xd9, 0);
-    return w.n;
+    /* the top half after the header, the bottom half from the buffer's middle, moved down after */
+    const int half = m->rows / 2;
+    size_t mid = w.n + (cap - w.n) / 2;
+    jpeg_job a = {m, slots, nslots, conceal, 0, half, fy, fc, {out + w.n, 0, mid - w.n, 0, 0}};
+    jpeg_job b = {m, slots, nslots, conceal, half, m->rows, fy, fc, {out + mid, 0, cap - mid - 2, 0, 0}};
+    if (o && o->both) o->both(jpeg_rows, &a, &b);
+    else jpeg_rows(&a), jpeg_rows(&b);
+    if (a.w.n > a.w.cap || b.w.n > b.w.cap) return cap + 1;
+    memmove(out + w.n + a.w.n, out + mid, b.w.n);
+    size_t n = w.n + a.w.n + b.w.n;
+    out[n] = 0xff, out[n + 1] = 0xd9;
+    return n + 2;
 }

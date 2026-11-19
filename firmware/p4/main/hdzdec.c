@@ -188,7 +188,8 @@ static void jpeg_spike(const hz_frame *f)
     q[0] = 1;
     for (int k = 1; k < 64; ++k) q[k] = (uint8_t)s_jpeg;
     int64_t t0 = esp_timer_get_time();
-    size_t n = hz_jpeg_frame(f->mode, f->slots, f->nslots, 1, q, q, in, in_cap);
+    const hz_opts jo = {.both = both};
+    size_t n = hz_jpeg_frame(f->mode, f->slots, f->nslots, 1, q, q, in, in_cap, &jo);
     int64_t t1 = esp_timer_get_time();
     if (n > in_cap) {
         say("err jpeg: %u bytes, more than %u\n", (unsigned)n, (unsigned)in_cap);
