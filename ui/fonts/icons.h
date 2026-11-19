@@ -3,7 +3,7 @@
 
 #include "font.h"
 
-typedef enum { ICON_USB, ICON_DESKTOP, ICON_SLASH, ICON_HAND_POINTER, ICON_CIRCLE, ICON_SD_CARD, ICON_BARS, ICON_TABLE_CELLS, ICON_GRIP } icon_t;
+typedef enum { ICON_USB, ICON_DESKTOP, ICON_SLASH, ICON_HAND_POINTER, ICON_CIRCLE, ICON_SD_CARD, ICON_BARS, ICON_TABLE_CELLS, ICON_GRIP, ICON_CHART_AREA } icon_t;
 
 extern const icon_set_t icons_24;
 extern const icon_set_t icons_36;
