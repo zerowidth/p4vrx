@@ -148,9 +148,21 @@ typedef struct {
     size_t slot0;        /* the word its first slot is in */
     int nslots;
 } hz_slot_sym;
-/* Its bus words (as the P4 captures them) to symbols, each with where its slots are; *sym (malloc'd, *max long) grows
- * as needed. Returns the symbols found, or -1 if it couldn't grow. */
-int hz_slot_symbols(const uint16_t *words, size_t n, hz_slot_sym **sym, int *max);
+/* The stream as it arrives: words at absolute indices, ring[i & mask] (a linear buffer: mask ~0), parsed into a
+ * history of symbols (slot0 the absolute index of its first slot word) from which complete frames are taken. */
+typedef struct {
+    const uint16_t *ring;
+    uint32_t mask, next, start, done;
+    unsigned t;
+    int nslots, any_done;
+    hz_slot_sym *sym;
+    int n, cap, base, frames, max_frames;
+    int latest, skipped;   /* latest: hand out only the newest complete frame, counting the ones passed over */
+} hz_stream;
+void hz_stream_init(hz_stream *s, const uint16_t *ring, uint32_t mask, uint32_t from);
+int hz_stream_feed(hz_stream *s, uint32_t to);
+int hz_stream_frames(hz_stream *s, uint32_t oldest, const hz_opts *o, hz_info *info, hz_frame_cb cb, void *ctx);
+void hz_stream_free(hz_stream *s);
 /* Frames from the stream, as models/hdz_stageb.py's assemble(), decoded. Returns frames decoded, or -1 on no memory. */
 int hz_receive_slots(const uint16_t *words, size_t n, const hz_opts *o, hz_info *info, hz_frame_cb cb, void *ctx);
 

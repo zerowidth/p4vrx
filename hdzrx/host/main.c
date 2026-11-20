@@ -5,6 +5,7 @@
  *         [--words FILE: the Nano's symbol stream, as models/hdz_front.py writes it, instead of the capture]
  *         [--slots FILE: the Nano's stage B stream (fpga/rtl/hdz_sb.v) as the P4 captures it, instead of the capture]
  *         [--strips: with --slots, the codec's rows of records as the P4 takes them, put back into planes]
+ *         [--ring N: with --slots, the words through a 2^N-word ring in 63 KB pieces, as the P4's DMA fills one]
  *         [--jpeg Q: each frame also as a baseline JPEG, AC terms quantised by Q, and at its coded width]
  *
  * Takes the first N samples (default 1,400,000, what the P4 decodes) after the capture's unsettled ones. */
@@ -45,6 +46,8 @@ static int64_t now_us(void)
 }
 
 static FILE *s_frames;
+/* --ring N: with --slots, the words through a 2^N-word ring in 63 KB pieces, as the P4's DMA fills its ring */
+static int s_ring_bits;
 /* --jpeg Q: each frame also as fN.jpg (AC terms quantised by Q) and at its coded width as fN.coded.ppm */
 static int s_jpeg;
 /* --strips: the codec's rows of records put back into planes here, to check them against its own planes */
@@ -138,6 +141,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--words") && i + 1 < argc) s_words = argv[++i];
         else if (!strcmp(argv[i], "--slots") && i + 1 < argc) s_words = argv[++i], slots = 1;
         else if (!strcmp(argv[i], "--strips")) o.row_out = row_out;
+        else if (!strcmp(argv[i], "--ring") && i + 1 < argc) s_ring_bits = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--jpeg") && i + 1 < argc) s_jpeg = atoi(argv[++i]);
     }
     char path[1024];
@@ -176,8 +180,26 @@ int main(int argc, char **argv)
         uint16_t *words = malloc(nw * 2);
         nw = fread(words, 2, nw, wf);
         fclose(wf);
-        frames = slots ? hz_receive_slots(words, nw, &o, &info, on_frame, NULL)
-                       : hz_receive_symbols(words, nw, &o, &info, on_frame, NULL);
+        if (slots && s_ring_bits) {
+            const uint32_t size = 1u << s_ring_bits, piece = 32256;
+            uint16_t *ring = calloc(size, 2);
+            hz_stream st;
+            hz_stream_init(&st, ring, size - 1, 0);
+            memset(&info, 0, sizeof info);
+            frames = 0;
+            for (uint32_t at = 0; at < nw && frames >= 0;) {
+                uint32_t k = nw - at < piece ? (uint32_t)(nw - at) : piece;
+                for (uint32_t i = 0; i < k; ++i) ring[(at + i) & (size - 1)] = words[at + i];
+                at += k;
+                if (hz_stream_feed(&st, at) < 0) frames = -1;
+                int got = frames < 0 ? -1 : hz_stream_frames(&st, at > size ? at - size : 0, &o, &info, on_frame, NULL);
+                frames = got < 0 ? -1 : frames + got;
+            }
+            hz_stream_free(&st);
+        } else {
+            frames = slots ? hz_receive_slots(words, nw, &o, &info, on_frame, NULL)
+                           : hz_receive_symbols(words, nw, &o, &info, on_frame, NULL);
+        }
     } else {
         frames = hz_receive(raw, n, fs, &o, &info, on_frame, NULL);
     }

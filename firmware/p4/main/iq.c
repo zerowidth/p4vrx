@@ -107,6 +107,9 @@ void iq_bs_build_lut(uint16_t *lut, float dc_i, float dc_q)
 static int64_t s_rate_t0, s_rate_t1;
 static size_t s_rate_b0, s_rate_b1;
 
+/* words the slots ring has taken, wrapping at 2^32 */
+static uint32_t s_ring_words;
+
 static bool IRAM_ATTR on_partial(parlio_rx_unit_handle_t rx, const parlio_rx_event_data_t *e, void *arg)
 {
     BaseType_t woken = pdFALSE;
@@ -889,6 +892,120 @@ bool iq_grab(int n, bool wide, bool hold, int data)
              slots ? 13333333 : 40000000, ch, mhz, decode_gain(), hdz, (double)score, wide ? "wide" : "narrow", wide ? " c5=" : "", wide ? reply : "",
              (unsigned long)crc, (unsigned)doubled, s_held ? " held=1" : "", spectra ? " data=spectra" : slots ? " data=slots" : "", (esp_timer_get_time() - t0) / 1000);
     return err == ESP_OK;
+}
+
+/* The slots ring: the Nano's stage B words (hdz_top) received without end into the start of the capture buffer, the
+ * DMA wrapping, its progress counted by the partial receives; a task of its own with the big stack sets it up and
+ * takes it down. */
+#define RING_WORDS (2u << 20)
+static TaskHandle_t s_ring_task;
+static bool s_ring_was;
+static volatile bool s_ring_stop;
+static volatile esp_err_t s_ring_err;
+static SemaphoreHandle_t s_ring_up;
+
+static void ring_task(void *arg)
+{
+    parlio_rx_unit_handle_t rx = NULL;
+    parlio_rx_delimiter_handle_t delim = NULL;
+    s_ext_descriptors = true;
+    esp_err_t err = iq_new_rx(RING_WORDS * 2, &rx);
+    s_ext_descriptors = false;
+    const parlio_rx_soft_delimiter_config_t dcfg = {
+        .sample_edge = PARLIO_SAMPLE_EDGE_POS, .bit_pack_order = PARLIO_BIT_PACK_ORDER_LSB, .eof_data_len = EOF_BYTES};
+    const parlio_rx_event_callbacks_t cbs = {.on_partial_receive = on_partial};
+    s_want = SIZE_MAX, s_got = 0, s_ring_words = 0;
+    if (err == ESP_OK) err = parlio_new_rx_soft_delimiter(&dcfg, &delim);
+    if (err == ESP_OK) err = parlio_rx_unit_register_event_callbacks(rx, &cbs, NULL);
+    if (err == ESP_OK) err = parlio_rx_unit_enable(rx, true);
+    if (err == ESP_OK) {
+        const parlio_receive_config_t rcfg = {.delimiter = delim, .flags.partial_rx_en = 1};
+        err = parlio_rx_unit_receive(rx, s_psram, RING_WORDS * 2, &rcfg);
+        if (err == ESP_OK) err = parlio_rx_soft_delimiter_start_stop(rx, delim, true);
+    }
+    s_ring_err = err;
+    xSemaphoreGive(s_ring_up);
+    while (err == ESP_OK && !s_ring_stop) vTaskDelay(pdMS_TO_TICKS(20));
+    if (delim) parlio_rx_soft_delimiter_start_stop(rx, delim, false);
+    if (rx) parlio_rx_unit_disable(rx);
+    if (delim) parlio_del_rx_delimiter(delim);
+    if (rx) iq_del_rx(rx);
+    s_ring_task = NULL;
+    xSemaphoreGive(s_ring_up);
+    vTaskDelete(NULL);
+}
+
+static void ring_release(void)
+{
+    nano_slots(false);
+    nano_control(0);
+    if (s_ring_was) decode_rx_resume();
+    s_ring_was = false;
+    xSemaphoreGive(buf_lock());
+}
+
+bool iq_ring_start(uint16_t **ring, size_t *words)
+{
+    int feat = nano_features();
+    if (!(feat & NANO_HAS_HDZ) || nano_build() < 9) {
+        say("err ring: slots need the Nano's hdz_top build 9 or later\n");
+        return false;
+    }
+    if (!prepare() || s_ring_task) return false;
+    static StackType_t *stack;
+    static StaticTask_t tcb;
+    if (!stack) stack = heap_caps_malloc(BIG_STACK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_ring_up) s_ring_up = xSemaphoreCreateBinary();
+    if (!stack || !s_ring_up) return false;
+    xSemaphoreTake(buf_lock(), portMAX_DELAY);
+    s_ring_was = decode_rx_pause();
+    nano_control(0);
+    nano_slots(true);
+    bus_enable(true);
+    s_ring_stop = false;
+    s_ring_task = xTaskCreateStatic(ring_task, "slots_ring", BIG_STACK / sizeof(StackType_t), NULL, 5, stack, &tcb);
+    xSemaphoreTake(s_ring_up, portMAX_DELAY);
+    if (s_ring_err != ESP_OK) {
+        /* the task takes itself down: wait for it */
+        xSemaphoreTake(s_ring_up, portMAX_DELAY);
+        say("err ring: %s\n", esp_err_to_name(s_ring_err));
+        ring_release();
+        return false;
+    }
+    *ring = s_psram, *words = RING_WORDS;
+    return true;
+}
+
+/* From the DMA's position, as the partial receives come one per interrupt and miss nodes that finish together. The
+ * register names the node after the one still being written, so the count stays two nodes behind it. */
+uint32_t iq_ring_written(void)
+{
+    static uint32_t last;
+    if (!s_ring_words) last = 0;
+    int ch = -1;
+    for (int k = 0; k < 3; ++k) {
+        if (AXI_DMA.in[k].conf.in_peri_sel.peri_in_sel_chn == 3) ch = k;
+    }
+    uint32_t desc = ch < 0 ? 0 : AXI_DMA.in[ch].conf.in_dscr_bf0.val;
+    if (!desc) return s_ring_words;
+    const uint32_t *d = (const uint32_t *)desc;
+    uint32_t off = (d[1] - (uint32_t)s_psram) / 2, node = (d[0] & 0xfff) / 2;
+    if (off >= RING_WORDS || !node) return s_ring_words;
+    uint32_t done = (off + RING_WORDS - 2 * node) % RING_WORDS;
+    uint32_t step = (done - last + RING_WORDS) % RING_WORDS;
+    /* a step near a whole ring is the start, before the DMA has finished a node */
+    if (step < RING_WORDS - 4 * node) s_ring_words += step, last = done;
+    return s_ring_words;
+}
+
+void iq_ring_stop(void)
+{
+    if (!s_ring_task) return;
+    s_ring_stop = true;
+    xSemaphoreTake(s_ring_up, portMAX_DELAY);
+    /* the idle task frees the static task's slot before the next start reuses it */
+    vTaskDelay(pdMS_TO_TICKS(5));
+    ring_release();
 }
 
 uint16_t *iq_buffer(size_t *bytes)

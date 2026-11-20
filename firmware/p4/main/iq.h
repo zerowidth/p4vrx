@@ -20,6 +20,11 @@ enum { IQ_RAW, IQ_SPECTRA, IQ_SLOTS };
 bool iq_grab(int n, bool wide, bool hold, int data);
 /* Leaves out iq_grab's ok line, for grabs in a loop. */
 void iq_grab_quiet(bool quiet);
+/* The Nano's stage B words received without end into a ring of *words words (a power of two), until iq_ring_stop;
+ * iq_ring_written counts the words written so far, the newest at (count - 1) % words. */
+bool iq_ring_start(uint16_t **ring, size_t *words);
+uint32_t iq_ring_written(void);
+void iq_ring_stop(void);
 /* The capture buffer, for samples uploaded from the host, and its size; iq_set_samples marks n of them as the last
  * capture. */
 uint16_t *iq_buffer(size_t *bytes);

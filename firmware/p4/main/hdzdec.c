@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "rom/cache.h"
+#include "esp_cache.h"
 #include "esp_cpu.h"
 #include "driver/jpeg_decode.h"
 #include "driver/ppa.h"
@@ -440,35 +442,105 @@ static int s_ref_runs, s_no_gap, s_force, s_words;
 
 static void run(int frames, size_t window, int conceal);
 
-/* hdz live [seconds]: the Nano's slots stream (hdz_top) grabbed again and again, each frame found re-coded and shown
- * through the JPEG pipeline; a line a second of what got through. */
-#define LIVE_WORDS 600000
+/* Invalidates the cache over ring words [a, b) (indices in the ring, a < b), widened to whole 128-byte lines: the CPU
+ * never writes the ring, so a line the DMA is still filling is only read again later. */
+static void ring_sync(uint16_t *ring, uint32_t a, uint32_t b)
+{
+    uintptr_t lo = (uintptr_t)(ring + a) & ~(uintptr_t)127, hi = ((uintptr_t)(ring + b) + 127) & ~(uintptr_t)127;
+    esp_cache_msync((void *)lo, hi - lo, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+}
+
+/* Parses up to w a chunk at a time while the L2 cache loads the next chunk from PSRAM, as the parse otherwise
+ * waits on every line it reads. Chunks divide the ring, so none wraps. */
+#define PRELOAD_WORDS 8192u
+static int feed_preloaded(hz_stream *st, uint16_t *ring, uint32_t words, uint32_t w)
+{
+    bool pre = false;
+    uint32_t autoload = 0;
+    int err = 0;
+    while (!err && st->next != w) {
+        uint32_t to = st->next + PRELOAD_WORDS - (st->next & (PRELOAD_WORDS - 1));
+        if (to - st->next > w - st->next) to = w;
+        if (pre) {
+            while (!Cache_L2_Cache_Preload_Done()) {}
+            Cache_End_L2_Cache_Preload(autoload);
+            pre = false;
+        }
+        if (to != w) {
+            uint32_t n = w - to < PRELOAD_WORDS ? w - to : PRELOAD_WORDS;
+            autoload = Cache_Start_L2_Cache_Preload((uint32_t)(ring + (to & (words - 1))), n * 2, 0);
+            pre = true;
+        }
+        err = hz_stream_feed(st, to);
+    }
+    if (pre) {
+        while (!Cache_L2_Cache_Preload_Done()) {}
+        Cache_End_L2_Cache_Preload(autoload);
+    }
+    return err;
+}
+
+/* hdz live [seconds]: the Nano's slots stream (hdz_top build 9) received without a break into a ring, parsed as it
+ * arrives, and the newest complete frame re-coded and shown through the JPEG pipeline each time it's free; a line a
+ * second of what got through and what the parse costs. */
 static void live(int seconds)
 {
+    uint16_t *ring;
+    size_t words;
     if (!jpeg_ready()) {
         say("err hdz live: no JPEG pipeline\n");
         return;
     }
-    s_live = 1, s_live_frames = s_live_dropped = 0, s_jpeg = s_jpeg ? s_jpeg : 2, s_words = IQ_SLOTS, s_show = true;
-    iq_grab_quiet(true);
-    int64_t t0 = esp_timer_get_time(), last = t0, end = t0 + (int64_t)seconds * 1000000;
-    int grabs = 0, frames0 = 0, shown0 = s_jshown;
-    while (esp_timer_get_time() < end) {
-        if (!iq_grab(LIVE_WORDS, false, true, IQ_SLOTS)) break;
-        ++grabs;
-        run(99, LIVE_WORDS, 1);
+    if (!iq_ring_start(&ring, &words)) return;
+    s_live = 1, s_live_frames = s_live_dropped = 0, s_jpeg = s_jpeg ? s_jpeg : 2, s_show = true;
+    hz_stream st;
+    hz_stream_init(&st, ring, (uint32_t)words - 1, 0);
+    st.latest = 1;
+    hz_opts o = {.mode = s_mode[0] ? s_mode : NULL, .no_picture = 1, .now_us = now_us};
+    int64_t t0 = esp_timer_get_time(), last = t0, end = t0 + (int64_t)seconds * 1000000, parse_us = 0;
+    int frames0 = 0, shown0 = s_jshown, err = 0;
+    uint32_t words0 = 0, behind = 0;
+    while (!err && esp_timer_get_time() < end) {
+        uint32_t w = iq_ring_written();
+        if (w == st.next) {
+            vTaskDelay(1);
+            continue;
+        }
+        /* more than the ring behind: start again from what's there */
+        if (w - st.next > words - 65536) {
+            ++behind;
+            hz_stream_free(&st);
+            hz_stream_init(&st, ring, (uint32_t)words - 1, w - (uint32_t)(words / 2));
+            st.latest = 1;
+        }
+        /* the DMA wrote these behind the cache */
+        uint32_t a = st.next & (words - 1), b = w & (words - 1);
+        if (a < b) ring_sync(ring, a, b);
+        else {
+            ring_sync(ring, a, (uint32_t)words);
+            if (b) ring_sync(ring, 0, b);
+        }
+        int64_t p0 = esp_timer_get_time();
+        if (feed_preloaded(&st, ring, (uint32_t)words, w) < 0) err = 1;
+        parse_us += esp_timer_get_time() - p0;
+        if (!err && hz_stream_frames(&st, w - (uint32_t)words + 65536, &o, NULL, on_frame, NULL) < 0) err = 1;
         int64_t now = esp_timer_get_time();
         if (now - last >= 1000000) {
-            say("live: %d grabs, %d frames re-coded, %d shown, %d dropped, %.1f fps\n", grabs, s_live_frames, s_jshown - shown0,
-                s_live_dropped, (s_live_frames - frames0) * 1e6 / (now - last));
-            last = now, frames0 = s_live_frames;
+            /* the parse's cost follows how much of the bus is idle, so a sample of the last 4096 words */
+            int idle = 0;
+            for (uint32_t k = w - 4096; k != w; ++k) idle += ring[k & (words - 1)] == 0x0101;
+            say("live: %.1f fps, %d frames re-coded, %d shown, %d passed over, %d dropped; %.1f M words/s, %d%% idle, parse %.0f%% of a core\n",
+                (s_live_frames - frames0) * 1e6 / (now - last), s_live_frames, s_jshown - shown0, st.skipped, s_live_dropped,
+                (w - words0) / (double)(now - last), idle * 100 / 4096, 100.0 * parse_us / (now - last));
+            last = now, frames0 = s_live_frames, words0 = w, parse_us = 0;
         }
     }
-    iq_grab_quiet(false);
+    iq_ring_stop();
+    hz_stream_free(&st);
     s_live = 0;
-    iq_resume_decoder();
-    say("ok hdz live grabs=%d frames=%d shown=%d dropped=%d s=%lld\n", grabs, s_live_frames, s_jshown - shown0, s_live_dropped,
-        (esp_timer_get_time() - t0) / 1000000);
+    if (err) say("err hdz live: no memory\n");
+    say("ok hdz live frames=%d shown=%d passed=%d dropped=%d behind=%u s=%lld\n", s_live_frames, s_jshown - shown0,
+        st.skipped, s_live_dropped, (unsigned)behind, (esp_timer_get_time() - t0) / 1000000);
 }
 
 static void run(int frames, size_t window, int conceal)

@@ -26,6 +26,8 @@ The Nano's `passthru_top` registers the C5's 14 lanes on its sample clock and dr
 
 `iq cap [samples] [pos|neg]` captures up to 1.6M samples into PSRAM through PARLIO RX (sample on the rising edge) and prints levels and per-lane toggle rates; `iq dump` sends them as base64. `still` decodes one NTSC field of a 1.4M-sample capture to 320x240 grey. `tools/iqcap.py` and `tools/still.py` run the whole sequence over the CH343 and save to `captures/` ([first frame](../experiments/2026-11-15-r4-first-frame.md)).
 
+`hdz live` receives the Nano's stage B slots stream (hdz_top build 9) without a break into a 4 MB PSRAM ring and parses it as it arrives. The PARLIO driver's partial-receive callback misses nodes that finish together, so the write position comes from the DMA's descriptor register. The parse costs 35-50% of a core on noise, bound by PSRAM reads ([slots ring](../experiments/2026-11-20-slots-ring.md)).
+
 ## Real-time decoder
 
 `decode on [channel]` is p4usb's decoder: `iq_start` probes at 40 MS/s (gain, then slipping the C5's clock until the rising-edge capture is clean, since the Nano re-registers the bus), then runs at 1 in 6 (13.33 MS/s) with the BitScrambler phase lookup. It fills 720x480 packed 4:2:0 frames at 60 fps; `video` shows the rate and `video grab` sends the newest frame, which `tools/grab.py` saves as PNG ([experiment](../experiments/2026-11-15-realtime-decoder.md)).
